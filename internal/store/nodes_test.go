@@ -28,6 +28,7 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 		Capabilities:  map[string]string{"os": "linux", "arch": "amd64"},
 		Labels:        map[string]string{"tier": "fast"},
 		MaxConcurrent: 4,
+		Weight:        2.5,
 		Running:       1,
 		Queued:        2,
 		Load:          0.75,
@@ -50,6 +51,9 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 	if got.Endpoint != n.Endpoint || got.Status != n.Status || got.Version != n.Version {
 		t.Fatalf("node = %+v", got)
 	}
+	if got.Weight != 2.5 {
+		t.Fatalf("weight = %v, want 2.5", got.Weight)
+	}
 	if !reflect.DeepEqual(got.Capabilities, n.Capabilities) {
 		t.Fatalf("capabilities = %v", got.Capabilities)
 	}
@@ -69,6 +73,7 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 	upd.Status = domain.NodeHealthy
 	upd.Version = "9.9.9"
 	upd.MaxConcurrent = 8
+	upd.Weight = 4
 	upd.Capabilities = map[string]string{"os": "linux"}
 	if err := db.UpsertNode(ctx, upd); err != nil {
 		t.Fatalf("second UpsertNode: %v", err)
@@ -77,7 +82,7 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Endpoint != upd.Endpoint || got.MaxConcurrent != 8 {
+	if got.Endpoint != upd.Endpoint || got.MaxConcurrent != 8 || got.Weight != 4 {
 		t.Fatalf("static fields not refreshed: %+v", got)
 	}
 	if got.Status != domain.NodePending {

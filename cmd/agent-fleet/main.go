@@ -22,6 +22,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/config"
 	"github.com/medivhc/agent-fleet/internal/discovery"
 	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/id"
 	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/runtime"
@@ -159,6 +160,7 @@ func runCoord(args []string) error {
 		Store:    db,
 		Registry: reg,
 		Clock:    clock.System{},
+		IDs:      id.New(),
 		Version:  version,
 	}).Handler()
 

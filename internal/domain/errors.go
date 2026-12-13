@@ -11,5 +11,6 @@ var (
 	ErrInvalidTransition   = errors.New("domain: illegal state transition")
 	ErrLeaseLost           = errors.New("domain: lease lost")
 	ErrQueueFull           = errors.New("domain: queue full")
+	ErrNoCandidate         = errors.New("domain: no eligible node")
 	ErrNotImplemented      = errors.New("domain: not implemented (W-02 skeleton)")
 )

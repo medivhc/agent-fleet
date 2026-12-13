@@ -41,7 +41,7 @@ func TestVersion(t *testing.T) {
 func TestUnimplementedEndpointReturnsTyped501(t *testing.T) {
 	srv := New(Deps{})
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/tasks", nil))
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/nope", nil))
 
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("status = %d, want 501", rec.Code)

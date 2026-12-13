@@ -85,55 +85,15 @@ func (d *DB) Close() error {
 	return first
 }
 
-// >>> W-11/W-12 TODO: replace the task/attempt/migration stubs with real
-// repository transactions. The node repository lives in nodes.go (W-10).
-
-func (d *DB) CreateTask(context.Context, domain.Task, domain.IdempotencyRecord) (domain.Task, bool, error) {
-	return domain.Task{}, false, fmt.Errorf("store.CreateTask: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) GetTask(context.Context, domain.TaskID) (domain.Task, error) {
-	return domain.Task{}, fmt.Errorf("store.GetTask: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) ListTasks(context.Context, domain.TaskFilter) ([]domain.Task, string, error) {
-	return nil, "", fmt.Errorf("store.ListTasks: %w", domain.ErrNotImplemented)
-}
+// >>> W-12/W-13 TODO: claim/finish and migration transactions. Node and task
+// repositories live in nodes.go and tasks.go.
 
 func (d *DB) ClaimRunnable(context.Context, time.Time, int, string, time.Duration) ([]domain.Claim, error) {
 	return nil, fmt.Errorf("store.ClaimRunnable: %w", domain.ErrNotImplemented)
 }
 
-func (d *DB) UpdateTask(context.Context, domain.TaskID, int64, func(*domain.Task) error) error {
-	return fmt.Errorf("store.UpdateTask: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) CreateAttempt(context.Context, domain.Attempt) error {
-	return fmt.Errorf("store.CreateAttempt: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) UpdateAttempt(context.Context, domain.Attempt, domain.AttemptState) error {
-	return fmt.Errorf("store.UpdateAttempt: %w", domain.ErrNotImplemented)
-}
-
 func (d *DB) FinishAttempt(context.Context, domain.Attempt, domain.TaskResult) error {
 	return fmt.Errorf("store.FinishAttempt: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) AppendTaskEvent(context.Context, domain.TaskEvent) (int64, error) {
-	return 0, fmt.Errorf("store.AppendTaskEvent: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) ListTaskEvents(context.Context, domain.TaskID, int64, int) ([]domain.TaskEvent, int64, error) {
-	return nil, 0, fmt.Errorf("store.ListTaskEvents: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) PutIdempotency(context.Context, domain.IdempotencyRecord) error {
-	return fmt.Errorf("store.PutIdempotency: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) GetIdempotency(context.Context, string, string) (domain.IdempotencyRecord, error) {
-	return domain.IdempotencyRecord{}, fmt.Errorf("store.GetIdempotency: %w", domain.ErrNotImplemented)
 }
 
 func (d *DB) CreateMigration(context.Context, domain.Migration) error {

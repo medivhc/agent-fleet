@@ -116,6 +116,10 @@ func (s *service) Register(ctx context.Context, spec NodeSpec) (domain.Node, err
 	if spec.MaxConcurrent <= 0 {
 		spec.MaxConcurrent = 1
 	}
+	weight := spec.Weight
+	if weight <= 0 {
+		weight = 1
+	}
 
 	now := s.deps.Clock.Now()
 	n := domain.Node{
@@ -125,6 +129,7 @@ func (s *service) Register(ctx context.Context, spec NodeSpec) (domain.Node, err
 		Capabilities:  copyMap(spec.Capabilities),
 		Labels:        copyMap(spec.Labels),
 		MaxConcurrent: spec.MaxConcurrent,
+		Weight:        weight,
 		TokenRef:      spec.TokenRef,
 		LastHeartbeat: now,
 		RegisteredAt:  now,
