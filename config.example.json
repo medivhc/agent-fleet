@@ -1,0 +1,50 @@
+{
+  "coordinator_id": "fleet-a",
+  "listen": "127.0.0.1:7420",
+  "data_dir": "~/.agent-fleet",
+  "api_token_file": "~/.agent-fleet/api-token",
+  "max_running_tasks": 32,
+  "max_queue": 1024,
+  "lease_ttl": "30s",
+  "heartbeat_interval": "10s",
+  "node_ttl": "35s",
+  "reconcile_interval": "5s",
+  "shutdown_grace": "15s",
+  "dispatch_workers": 8,
+  "default_max_attempts": 3,
+  "retry": {
+    "base_backoff": "1s",
+    "max_backoff": "60s",
+    "jitter": 1.0
+  },
+  "routing": {
+    "weight_capacity": 0.45,
+    "weight_health": 0.20,
+    "weight_latency": 0.15,
+    "weight_affinity": 0.10,
+    "weight_preference": 0.10,
+    "latency_cap_ms": 2000
+  },
+  "nodes": [
+    {
+      "id": "node-a",
+      "endpoint": "http://node-a.internal:7419",
+      "token_file": "~/.agent-fleet/tokens/node-a.token",
+      "max_concurrent": 4,
+      "weight": 1.0,
+      "capabilities": {
+        "os": "linux",
+        "arch": "amd64",
+        "models": "gpt-5.6-terra",
+        "tools": "read_file,write_file,run_tests",
+        "zone": "lan"
+      },
+      "labels": {"tier": "fast"}
+    }
+  ],
+  "nexus": {
+    "home": "~/.nexus",
+    "discovery": "static",
+    "suffix": ".internal"
+  }
+}

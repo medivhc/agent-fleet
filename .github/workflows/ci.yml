@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "w**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: true
+      - name: build (no cgo)
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+      - name: vet (no cgo)
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+      - name: test (no cgo)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+      # The race detector needs cgo on linux/amd64, so this step opts in.
+      - name: test -race
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: true
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+      - name: vet
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+      - name: test
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+  cross:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+          - { goos: android, goarch: arm64 }
+          - { goos: linux,   goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: true
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build ./...
+      - name: compile test binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go test -exec=/bin/true -count=1 ./...
+
+  no-cgo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: true
+      - name: dependency graph must not contain package C
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          bad="$(go list -deps -f '{{if eq .ImportPath "C"}}{{.ImportPath}}{{end}}' ./...)"
+          if [ -n "$bad" ]; then
+            echo "cgo package C found in dependency graph" >&2
+            exit 1
+          fi
