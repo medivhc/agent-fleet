@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/medivhc/agent-fleet/internal/domain"
 )
@@ -32,6 +33,24 @@ type RuntimeVersion struct {
 	Commit        string `json:"commit"`
 	BuildDate     string `json:"build_date"`
 	SchemaVersion int    `json:"schema_version"`
+	GOOS          string `json:"goos,omitempty"`
+	GOARCH        string `json:"goarch,omitempty"`
+}
+
+// HTTPError is a non-2xx response from an agent-runtime node. The prober uses
+// Status to distinguish authentication failures (quarantine) from transient
+// reachability failures (retry).
+type HTTPError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *HTTPError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("agent-runtime: HTTP %d %s: %s", e.Status, e.Code, e.Message)
+	}
+	return fmt.Sprintf("agent-runtime: HTTP %d", e.Status)
 }
 
 // CreateSessionRequest is the POST /v1/sessions body.

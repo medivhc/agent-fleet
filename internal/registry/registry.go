@@ -6,6 +6,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/discovery"
@@ -29,46 +30,256 @@ type Registry interface {
 	Mark(ctx context.Context, id domain.NodeID, st domain.NodeStatus, reason string) error
 }
 
-// Deps are the collaborators a registry implementation needs. Prober uses the
-// runtime factory to call /healthz and /version.
+// Deps are the collaborators a registry implementation needs. Discovery is
+// used by the coordinator wiring to seed Register; the registry itself is
+// transport-free and only persists state transitions.
 type Deps struct {
 	Store     store.Store
 	Discovery discovery.Discovery
 	Runtime   runtime.RuntimeFactory
 	Clock     domain.Clock
+
+	// NodeTTL is how long a node may go without a successful probe before it
+	// is marked offline (default 35s, §6.1).
+	NodeTTL time.Duration
+	// QuarantineThreshold is the consecutive failure count that isolates a
+	// node (default 5, §6.1).
+	QuarantineThreshold int
+	// QuarantineBaseBackoff and QuarantineMaxBackoff bound the exponential
+	// probe backoff for a quarantined node (30s..5m, §6.1).
+	QuarantineBaseBackoff time.Duration
+	QuarantineMaxBackoff  time.Duration
+	// LatencyAlpha is the EWMA weight of the newest sample (default 0.2, §6.4).
+	LatencyAlpha float64
 }
 
-// service is the W-10 implementation placeholder.
+const (
+	defaultNodeTTL             = 35 * time.Second
+	defaultQuarantineThreshold = 5
+	defaultQuarantineBase      = 30 * time.Second
+	defaultQuarantineMax       = 5 * time.Minute
+	defaultLatencyAlpha        = 0.2
+)
+
 type service struct {
 	deps Deps
+
+	nodeTTL             time.Duration
+	quarantineThreshold int
+	quarantineBase      time.Duration
+	quarantineMax       time.Duration
+	latencyAlpha        float64
 }
 
 var _ Registry = (*service)(nil)
 
-// New returns a registry skeleton. W-10 fills in the probe loop and TTL state
-// machine; until then every method reports ErrNotImplemented.
+// New returns the W-10 registry implementation.
 func New(deps Deps) Registry {
 	if deps.Clock == nil {
 		deps.Clock = clock.System{}
 	}
-	return &service{deps: deps}
+	s := &service{
+		deps:                deps,
+		nodeTTL:             deps.NodeTTL,
+		quarantineThreshold: deps.QuarantineThreshold,
+		quarantineBase:      deps.QuarantineBaseBackoff,
+		quarantineMax:       deps.QuarantineMaxBackoff,
+		latencyAlpha:        deps.LatencyAlpha,
+	}
+	if s.nodeTTL <= 0 {
+		s.nodeTTL = defaultNodeTTL
+	}
+	if s.quarantineThreshold <= 0 {
+		s.quarantineThreshold = defaultQuarantineThreshold
+	}
+	if s.quarantineBase <= 0 {
+		s.quarantineBase = defaultQuarantineBase
+	}
+	if s.quarantineMax < s.quarantineBase {
+		s.quarantineMax = defaultQuarantineMax
+	}
+	if s.latencyAlpha <= 0 || s.latencyAlpha > 1 {
+		s.latencyAlpha = defaultLatencyAlpha
+	}
+	return s
 }
 
-// >>> W-10 TODO: upsert configured nodes, run the heartbeat prober, implement
-// pending/healthy/degraded/draining/offline/quarantined transitions and TTL.
+// Register upserts one configured node. The first registration starts in
+// pending; a restart keeps the stored status so health history survives.
+func (s *service) Register(ctx context.Context, spec NodeSpec) (domain.Node, error) {
+	if spec.ID == "" {
+		return domain.Node{}, fmt.Errorf("registry.Register: node id is required")
+	}
+	if spec.Endpoint == "" {
+		return domain.Node{}, fmt.Errorf("registry.Register %s: endpoint is required", spec.ID)
+	}
+	if spec.MaxConcurrent <= 0 {
+		spec.MaxConcurrent = 1
+	}
 
-func (s *service) Register(context.Context, NodeSpec) (domain.Node, error) {
-	return domain.Node{}, fmt.Errorf("registry.Register: %w", domain.ErrNotImplemented)
+	now := s.deps.Clock.Now()
+	n := domain.Node{
+		ID:            domain.NodeID(spec.ID),
+		Endpoint:      spec.Endpoint,
+		Status:        domain.NodePending,
+		Capabilities:  copyMap(spec.Capabilities),
+		Labels:        copyMap(spec.Labels),
+		MaxConcurrent: spec.MaxConcurrent,
+		TokenRef:      spec.TokenRef,
+		LastHeartbeat: now,
+		RegisteredAt:  now,
+		UpdatedAt:     now,
+	}
+	if err := s.deps.Store.UpsertNode(ctx, n); err != nil {
+		return domain.Node{}, err
+	}
+	return s.deps.Store.GetNode(ctx, n.ID)
 }
 
-func (s *service) Heartbeat(context.Context, Heartbeat) error {
-	return fmt.Errorf("registry.Heartbeat: %w", domain.ErrNotImplemented)
+// Heartbeat applies one probe result to the node state machine.
+//
+// A successful probe clears the failure streak and returns operator-controlled
+// states (draining, quarantined) untouched. A failed probe increments the
+// streak, quarantines at the threshold, and ages the node to offline once the
+// TTL since the last successful heartbeat has elapsed.
+func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
+	if h.NodeID == "" {
+		return fmt.Errorf("registry.Heartbeat: node id is required")
+	}
+	cur, err := s.deps.Store.GetNode(ctx, h.NodeID)
+	if err != nil {
+		return err
+	}
+	now := h.At
+	if now.IsZero() {
+		now = s.deps.Clock.Now()
+	}
+
+	next := domain.NodeHealth{
+		Status:        cur.Status,
+		Version:       h.Version,
+		Platform:      h.Platform,
+		LatencyMS:     cur.LatencyMS,
+		FailureCount:  cur.FailureCount,
+		CooldownUntil: cur.CooldownUntil,
+		LastHeartbeat: cur.LastHeartbeat,
+		At:            now,
+	}
+
+	if h.Status == domain.NodeHealthy {
+		next.LatencyMS = s.ewma(cur.LatencyMS, h.LatencyMS)
+		next.FailureCount = 0
+		next.LastHeartbeat = now
+		switch cur.Status {
+		case domain.NodeDraining:
+			// Operator intent wins until an explicit resume.
+			next.Status = domain.NodeDraining
+		case domain.NodeQuarantined:
+			// A healthy probe proves reachability but never auto-resumes a
+			// quarantined node; an operator must call resume.
+			next.Status = domain.NodeQuarantined
+			next.CooldownUntil = nil
+		default:
+			next.Status = domain.NodeHealthy
+			next.CooldownUntil = nil
+		}
+		return s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next)
+	}
+
+	next.FailureCount = cur.FailureCount + 1
+	switch cur.Status {
+	case domain.NodeDraining:
+		// Keep the operator's drain state; failures still count.
+	case domain.NodeQuarantined:
+		next.CooldownUntil = s.quarantineCooldown(now, next.FailureCount)
+	default:
+		if next.FailureCount >= s.quarantineThreshold {
+			next.Status = domain.NodeQuarantined
+			next.CooldownUntil = s.quarantineCooldown(now, next.FailureCount)
+		} else if !cur.LastHeartbeat.IsZero() && now.Sub(cur.LastHeartbeat) >= s.nodeTTL {
+			next.Status = domain.NodeOffline
+		}
+	}
+	return s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next)
 }
 
-func (s *service) Snapshot(context.Context) ([]domain.Node, error) {
-	return nil, fmt.Errorf("registry.Snapshot: %w", domain.ErrNotImplemented)
+// Snapshot returns the current node list, ordered by id by the store.
+func (s *service) Snapshot(ctx context.Context) ([]domain.Node, error) {
+	return s.deps.Store.ListNodes(ctx)
 }
 
-func (s *service) Mark(context.Context, domain.NodeID, domain.NodeStatus, string) error {
-	return fmt.Errorf("registry.Mark: %w", domain.ErrNotImplemented)
+// Mark applies an operator transition. resume is represented as NodePending:
+// the next probe decides whether the node becomes healthy.
+func (s *service) Mark(ctx context.Context, id domain.NodeID, st domain.NodeStatus, reason string) error {
+	if id == "" {
+		return fmt.Errorf("registry.Mark: node id is required")
+	}
+	cur, err := s.deps.Store.GetNode(ctx, id)
+	if err != nil {
+		return err
+	}
+	now := s.deps.Clock.Now()
+	next := domain.NodeHealth{
+		Status:        st,
+		Version:       cur.Version,
+		Platform:      cur.Platform,
+		LatencyMS:     cur.LatencyMS,
+		FailureCount:  cur.FailureCount,
+		CooldownUntil: cur.CooldownUntil,
+		LastHeartbeat: cur.LastHeartbeat,
+		At:            now,
+	}
+	switch st {
+	case domain.NodePending: // resume
+		next.FailureCount = 0
+		next.CooldownUntil = nil
+	case domain.NodeDraining:
+		// no extra state
+	case domain.NodeQuarantined:
+		next.CooldownUntil = s.quarantineCooldown(now, maxInt(next.FailureCount, s.quarantineThreshold))
+	default:
+		return fmt.Errorf("registry.Mark %s: unsupported target status %q", id, st)
+	}
+	_ = reason // persisted by the audit recorder (W-12); node row has no reason column
+	return s.deps.Store.UpdateNodeHealth(ctx, id, next)
+}
+
+func (s *service) ewma(prev, sample float64) float64 {
+	return (1-s.latencyAlpha)*prev + s.latencyAlpha*sample
+}
+
+// quarantineCooldown returns now + base*2^(failures-threshold), capped at the
+// configured maximum. The first quarantine waits one base interval.
+func (s *service) quarantineCooldown(now time.Time, failures int) *time.Time {
+	exp := failures - s.quarantineThreshold
+	if exp < 0 {
+		exp = 0
+	}
+	d := s.quarantineBase
+	for i := 0; i < exp; i++ {
+		if d >= s.quarantineMax {
+			break
+		}
+		d *= 2
+	}
+	if d > s.quarantineMax {
+		d = s.quarantineMax
+	}
+	t := now.Add(d)
+	return &t
+}
+
+func copyMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

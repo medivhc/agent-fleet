@@ -1,11 +1,12 @@
-// Package api is the HTTP control plane. In W-02 it only serves health/version
-// and returns a typed 501 for the task/node/SSE endpoints that W-10/W-11 fill
-// in. Handlers validate and enqueue; they never dispatch or change task state
-// directly.
+// Package api is the HTTP control plane. It serves health/version and the W-10
+// node endpoints; task and SSE endpoints still return a typed 501 until
+// W-11/W-12. Handlers validate and delegate; they never dispatch or change task
+// state directly.
 package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/medivhc/agent-fleet/internal/domain"
@@ -43,8 +44,10 @@ func (s *Server) Handler() http.Handler { return s.mux }
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/version", s.handleVersion)
+	s.mux.HandleFunc("GET /v1/nodes", s.handleListNodes)
+	s.mux.HandleFunc("POST /v1/nodes/{id}/drain", s.handleDrainNode)
+	s.mux.HandleFunc("POST /v1/nodes/{id}/resume", s.handleResumeNode)
 
-	// >>> W-10 TODO: GET/POST /v1/nodes, POST /v1/nodes/{id}/resume
 	// >>> W-11 TODO: POST/GET /v1/tasks, GET /v1/tasks/{id}, cancel/retry, events/SSE
 	// >>> W-12 TODO: task result/attempt summaries
 	s.mux.HandleFunc("/v1/", s.handleNotImplemented)
@@ -60,6 +63,60 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 		v = "dev"
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"version": v})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Registry == nil {
+		writeError(w, http.StatusServiceUnavailable, "registry_unavailable",
+			"node registry is not configured", true)
+		return
+	}
+	nodes, err := s.deps.Registry.Snapshot(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+}
+
+func (s *Server) handleDrainNode(w http.ResponseWriter, r *http.Request) {
+	s.markNode(w, r, domain.NodeDraining)
+}
+
+func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
+	s.markNode(w, r, domain.NodePending)
+}
+
+// markNode applies an operator transition and returns the refreshed node. The
+// transition itself is owned by registry.Mark; handlers never edit status.
+func (s *Server) markNode(w http.ResponseWriter, r *http.Request, target domain.NodeStatus) {
+	id := domain.NodeID(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "node id is required", false)
+		return
+	}
+	if s.deps.Registry == nil {
+		writeError(w, http.StatusServiceUnavailable, "registry_unavailable",
+			"node registry is not configured", true)
+		return
+	}
+	if err := s.deps.Registry.Mark(r.Context(), id, target, "api"); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node_not_found", "node not found", false)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
+		return
+	}
+	if s.deps.Store != nil {
+		if n, err := s.deps.Store.GetNode(r.Context(), id); err == nil {
+			writeJSON(w, http.StatusAccepted, map[string]any{"node": n})
+			return
+		}
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"node": map[string]any{"id": id, "status": target},
+	})
 }
 
 func (s *Server) handleNotImplemented(w http.ResponseWriter, r *http.Request) {
