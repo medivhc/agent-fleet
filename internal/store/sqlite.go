@@ -85,25 +85,8 @@ func (d *DB) Close() error {
 	return first
 }
 
-// >>> W-10/W-11 TODO: replace these stubs with real repository transactions.
-// They exist so the coordinator can be wired and interface drift is caught at
-// compile time before the storage work item starts.
-
-func (d *DB) UpsertNode(context.Context, domain.Node) error {
-	return fmt.Errorf("store.UpsertNode: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) GetNode(context.Context, domain.NodeID) (domain.Node, error) {
-	return domain.Node{}, fmt.Errorf("store.GetNode: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) ListNodes(context.Context) ([]domain.Node, error) {
-	return nil, fmt.Errorf("store.ListNodes: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) UpdateNodeHealth(context.Context, domain.NodeID, domain.NodeHealth) error {
-	return fmt.Errorf("store.UpdateNodeHealth: %w", domain.ErrNotImplemented)
-}
+// >>> W-11/W-12 TODO: replace the task/attempt/migration stubs with real
+// repository transactions. The node repository lives in nodes.go (W-10).
 
 func (d *DB) CreateTask(context.Context, domain.Task, domain.IdempotencyRecord) (domain.Task, bool, error) {
 	return domain.Task{}, false, fmt.Errorf("store.CreateTask: %w", domain.ErrNotImplemented)

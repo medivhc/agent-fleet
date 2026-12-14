@@ -1,6 +1,6 @@
-// Command agent-fleet is the coordinator binary. W-02 wires configuration,
-// SQLite migration and a health-only HTTP skeleton; the scheduler and task API
-// are filled in by W-10/W-11.
+// Command agent-fleet is the coordinator binary. It loads configuration,
+// migrates SQLite, registers nodes and runs the heartbeat prober (W-10). The
+// scheduler and task API are filled in by W-11/W-12.
 package main
 
 import (
@@ -8,17 +8,24 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/medivhc/agent-fleet/internal/api"
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/config"
+	"github.com/medivhc/agent-fleet/internal/discovery"
+	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/obs"
+	"github.com/medivhc/agent-fleet/internal/registry"
+	"github.com/medivhc/agent-fleet/internal/runtime"
+	"github.com/medivhc/agent-fleet/internal/runtime/agentruntime"
 	"github.com/medivhc/agent-fleet/internal/store"
 )
 
@@ -67,8 +74,8 @@ func run(args []string) int {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage: agent-fleet <coord|doctor|migrate|version> [flags]
 
-  coord    start the coordinator (W-02: health/version only)
-  doctor   check configuration (W-02 placeholder; W-10 adds probes)
+  coord    start the coordinator (health/version + node management)
+  doctor   validate configuration and probe configured nodes
   migrate  apply embedded SQLite migrations and exit
   version  print version/commit/build date
 `)
@@ -91,10 +98,10 @@ func runCoord(args []string) error {
 	if err != nil {
 		return err
 	}
-	// The HTTP auth layer lands in W-10. Until then, refuse to expose the
-	// skeleton unauthenticated on a non-loopback address.
+	// HTTP auth is not implemented yet. Until it lands, refuse to expose the
+	// control plane unauthenticated on a non-loopback address.
 	if !config.IsLoopbackListen(cfg.Listen) {
-		return fmt.Errorf("coord: listen %q is not loopback; HTTP auth is not implemented until W-10", cfg.Listen)
+		return fmt.Errorf("coord: listen %q is not loopback; HTTP auth is not implemented yet", cfg.Listen)
 	}
 
 	log := obs.NewLogger(os.Stderr, "info")
@@ -110,13 +117,49 @@ func runCoord(args []string) error {
 		return err
 	}
 
-	// >>> W-10/W-11 TODO: acquire <data_dir>/coordinator.lock, take the
-	// coordinator lease, register configured nodes, start the prober,
-	// scheduler, dispatcher and reconciler before listening.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// §3.3 startup order: register configured nodes (pending), take one probe
+	// sweep, then start the HTTP server and the periodic prober.
+	specs := nodeSpecs(cfg)
+	rtFactory := buildRuntimeFactory(cfg, log)
+	reg := registry.New(registry.Deps{
+		Store:     db,
+		Discovery: discovery.NewStatic(specs),
+		Runtime:   rtFactory,
+		Clock:     clock.System{},
+		NodeTTL:   cfg.NodeTTL.Std(),
+	})
+	for _, spec := range specs {
+		if _, err := reg.Register(context.Background(), spec); err != nil {
+			return fmt.Errorf("coord: register node %s: %w", spec.ID, err)
+		}
+	}
+	prober := registry.NewProber(reg, db, rtFactory, clock.System{}, registry.ProberOptions{
+		Interval: cfg.HeartbeatInterval.Std(),
+		Timeout:  2 * time.Second,
+		Logger:   log,
+	})
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := prober.ProbeOnce(probeCtx); err != nil {
+		log.Warn("initial node probe incomplete", "err", err)
+	}
+	cancelProbe()
+
+	proberDone := make(chan struct{})
+	go func() {
+		defer close(proberDone)
+		prober.Run(ctx)
+	}()
+
+	// >>> W-11/W-12 TODO: acquire <data_dir>/coordinator.lock, take the
+	// coordinator lease, and start the scheduler/dispatcher/reconciler.
 	handler := api.New(api.Deps{
-		Store:   db,
-		Clock:   clock.System{},
-		Version: version,
+		Store:    db,
+		Registry: reg,
+		Clock:    clock.System{},
+		Version:  version,
 	}).Handler()
 
 	httpSrv := &http.Server{
@@ -125,12 +168,9 @@ func runCoord(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("coord listening", "addr", cfg.Listen, "skeleton", true)
+		log.Info("coord listening", "addr", cfg.Listen, "nodes", len(specs))
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -138,15 +178,19 @@ func runCoord(args []string) error {
 
 	select {
 	case err := <-errCh:
+		stop()
+		<-proberDone
 		return fmt.Errorf("coord: serve: %w", err)
 	case <-ctx.Done():
 	}
+	stop()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace.Std())
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("coord: shutdown: %w", err)
 	}
+	<-proberDone
 	log.Info("coord stopped")
 	return nil
 }
@@ -164,7 +208,7 @@ func runDoctor(args []string) error {
 			return err
 		}
 	}
-	fmt.Println("agent-fleet doctor (W-02 placeholder)")
+	fmt.Println("agent-fleet doctor")
 	if *cfgPath == "" {
 		fmt.Println("config: defaults (pass --config to validate a real file)")
 	} else {
@@ -174,11 +218,47 @@ func runDoctor(args []string) error {
 	fmt.Printf("listen: %s\n", cfg.Listen)
 	fmt.Printf("data_dir: %s\n", cfg.DataDir)
 	fmt.Printf("nodes: %d configured\n", len(cfg.Nodes))
-	// >>> W-10 TODO: check DB/migrations, token file permissions, DNS/TCP,
-	// /healthz, /version, and capability matching; warn on public endpoints.
-	fmt.Println("db: not checked (W-10)")
-	fmt.Println("nodes: not probed (W-10)")
-	fmt.Println("doctor: ok (placeholder)")
+
+	failures := 0
+	for _, n := range cfg.Nodes {
+		if n.TokenFile != "" {
+			if _, err := os.Stat(n.TokenFile); err != nil {
+				fmt.Printf("node %s: token_file: %v\n", n.ID, err)
+				failures++
+				continue
+			}
+		}
+		client, err := agentruntime.New(agentruntime.Options{
+			BaseURL:    n.Endpoint,
+			Token:      readToken(n.TokenFile),
+			HTTPClient: &http.Client{Timeout: 3 * time.Second},
+		})
+		if err != nil {
+			fmt.Printf("node %s: %v\n", n.ID, err)
+			failures++
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if herr := client.Health(ctx); herr != nil {
+			cancel()
+			fmt.Printf("node %s: health: %v\n", n.ID, herr)
+			failures++
+			continue
+		}
+		ver, verr := client.Version(ctx)
+		cancel()
+		if verr != nil {
+			fmt.Printf("node %s: version: %v\n", n.ID, verr)
+			failures++
+			continue
+		}
+		fmt.Printf("node %s: ok (version %s, %s/%s, %d concurrent)\n",
+			n.ID, ver.Version, ver.GOOS, ver.GOARCH, n.MaxConcurrent)
+	}
+	if failures > 0 {
+		return fmt.Errorf("doctor: %d node(s) failed", failures)
+	}
+	fmt.Println("doctor: ok")
 	return nil
 }
 
@@ -222,4 +302,51 @@ func ensureDataDir(dir string) error {
 		return fmt.Errorf("chmod data_dir %s: %w", dir, err)
 	}
 	return nil
+}
+
+// nodeSpecs converts the static config list into the discovery shape. TokenRef
+// is the node id, never the token value or a filesystem path (§3.1).
+func nodeSpecs(cfg config.Config) []discovery.Spec {
+	out := make([]discovery.Spec, 0, len(cfg.Nodes))
+	for _, n := range cfg.Nodes {
+		out = append(out, discovery.Spec{
+			ID:            n.ID,
+			Endpoint:      n.Endpoint,
+			TokenRef:      n.ID,
+			Capabilities:  n.Capabilities,
+			Labels:        n.Labels,
+			MaxConcurrent: n.MaxConcurrent,
+			Weight:        n.Weight,
+		})
+	}
+	return out
+}
+
+// buildRuntimeFactory reads each node's bearer token once at startup and keeps
+// it in memory. Tokens are never written to the database or logs.
+func buildRuntimeFactory(cfg config.Config, log *slog.Logger) runtime.RuntimeFactory {
+	opts := make(map[domain.NodeID]agentruntime.Options, len(cfg.Nodes))
+	for _, n := range cfg.Nodes {
+		token := readToken(n.TokenFile)
+		if n.TokenFile != "" && token == "" {
+			log.Warn("node token file unreadable or empty", "node", n.ID, "file", n.TokenFile)
+		}
+		opts[domain.NodeID(n.ID)] = agentruntime.Options{
+			BaseURL:    n.Endpoint,
+			Token:      token,
+			HTTPClient: &http.Client{Timeout: 2 * time.Second},
+		}
+	}
+	return agentruntime.NewFactory(opts)
+}
+
+func readToken(path string) string {
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }

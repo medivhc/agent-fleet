@@ -62,6 +62,10 @@ type Heartbeat struct {
 }
 
 // NodeHealth is the persistence-layer projection of a heartbeat.
+//
+// LastHeartbeat advances only on a successful probe; At is the time the health
+// row was written and is used for updated_at. Keeping them separate is what
+// lets a run of failed probes age a node out without pretending it was seen.
 type NodeHealth struct {
 	Status        NodeStatus
 	Version       string
@@ -69,5 +73,6 @@ type NodeHealth struct {
 	LatencyMS     float64
 	FailureCount  int
 	CooldownUntil *time.Time
+	LastHeartbeat time.Time
 	At            time.Time
 }

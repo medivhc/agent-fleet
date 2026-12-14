@@ -5,7 +5,9 @@ package agentruntime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -48,14 +50,83 @@ func New(opts Options) (*Client, error) {
 	return &Client{baseURL: base, token: opts.Token, http: hc}, nil
 }
 
-// >>> W-12 TODO: implement the §8.1 endpoints, SSE replay and error mapping.
+// >>> W-12 TODO: implement the remaining §8.1 endpoints, SSE replay and error
+// mapping. W-10 implements health/version because the heartbeat prober needs
+// exactly those two calls.
 
-func (c *Client) Health(context.Context) error {
-	return fmt.Errorf("agentruntime.Health: %w", domain.ErrNotImplemented)
+// Health calls GET /v1/healthz. Any 2xx is healthy.
+func (c *Client) Health(ctx context.Context) error {
+	req, err := c.request(ctx, http.MethodGet, "/v1/healthz", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("agentruntime.Health: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return decodeHTTPError(resp)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
 }
 
-func (c *Client) Version(context.Context) (runtime.RuntimeVersion, error) {
-	return runtime.RuntimeVersion{}, fmt.Errorf("agentruntime.Version: %w", domain.ErrNotImplemented)
+// Version calls GET /v1/version.
+func (c *Client) Version(ctx context.Context) (runtime.RuntimeVersion, error) {
+	var v runtime.RuntimeVersion
+	if err := c.getJSON(ctx, "/v1/version", &v); err != nil {
+		return runtime.RuntimeVersion{}, fmt.Errorf("agentruntime.Version: %w", err)
+	}
+	return v, nil
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("agentruntime: build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	return req, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	req, err := c.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return decodeHTTPError(resp)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
+// decodeHTTPError maps the runtime error envelope (§8.6) onto runtime.HTTPError.
+func decodeHTTPError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	out := runtime.HTTPError{Status: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+	var envelope struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Code != "" {
+		out.Code = envelope.Error.Code
+		out.Message = envelope.Error.Message
+	}
+	return &out
 }
 
 func (c *Client) CreateSession(context.Context, runtime.CreateSessionRequest) (runtime.Session, error) {
