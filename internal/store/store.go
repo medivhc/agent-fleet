@@ -33,9 +33,7 @@ type Store interface {
 	RetryTask(ctx context.Context, id domain.TaskID, actor string) (domain.Task, error)
 	ClaimRunnable(ctx context.Context, now time.Time, limit int, owner string, ttl time.Duration) ([]domain.Claim, error)
 	UpdateTask(ctx context.Context, id domain.TaskID, expectVersion int64, fn func(*domain.Task) error) error
-	UpdateTaskWithEvent(ctx context.Context, id domain.TaskID, expectVersion int64, fn func(*domain.Task) error, event domain.TaskEvent) (domain.Task, error)
 	CreateAttempt(ctx context.Context, a domain.Attempt) error
-	GetAttempt(ctx context.Context, id domain.AttemptID) (domain.Attempt, error)
 	UpdateAttempt(ctx context.Context, a domain.Attempt, expectState domain.AttemptState) error
 	ListAttempts(ctx context.Context, taskID domain.TaskID) ([]domain.Attempt, error)
 	FinishAttempt(ctx context.Context, a domain.Attempt, r domain.TaskResult) error

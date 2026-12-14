@@ -3,14 +3,13 @@
 
 ## 当前状态
 
-W-02 骨架 + W-10 节点注册与心跳 + W-11 任务模型与路由 + W-12 结果汇聚与重试：
-包布局、领域类型与接口、SQLite 迁移、节点 Repository、Registry 状态机
-（pending/healthy/degraded/draining/offline/quarantined）、主动探测、静态发现、
-节点 API、任务 CRUD/幂等/取消/重试/事件流、纯路由选择器、attempt 结果回报、
-任务级结果/usage 汇聚、父子任务策略、指数退避重试与到期重新入队、`doctor` 探测。
+W-02 骨架 + W-10 节点注册与心跳 + W-11 任务模型与路由：包布局、领域类型与
+接口、SQLite 迁移、节点 Repository、Registry 状态机（pending/healthy/degraded/
+draining/offline/quarantined）、主动探测、静态发现、节点 API、任务 CRUD/幂等/
+取消/重试/事件流、纯路由选择器与 `doctor` 探测已就位。
 
-runtime 派发/SSE 对账、会话迁移（W-13）、platoon（W-14）与 e2e（W-15）仍待
-实现，代码中以 `TODO` 标注。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
+runtime 派发与汇聚（W-12）、会话迁移（W-13）、platoon（W-14）与 e2e（W-15）
+仍待实现，代码中以 `TODO` 标注。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
 
 ```bash
 make build vet test        # CGO_ENABLED=0 构建/静态检查/测试
@@ -24,7 +23,6 @@ go run ./cmd/agent-fleet coord --config ./config.example.json   # 健康/版本 
 ```
 
 `coord` 提供 `/v1/healthz`、`/v1/version`、`/v1/nodes` 节点管理与 `/v1/tasks`
-任务/事件/结果回报 API；派发与 handoff 端点仍返回带错误码的 `501`。
-实现说明见 [`docs/coordinator/10-nodes.md`](docs/coordinator/10-nodes.md)、
-[`docs/coordinator/11-tasks.md`](docs/coordinator/11-tasks.md) 与
-[`docs/coordinator/12-results.md`](docs/coordinator/12-results.md)。
+任务/事件 API；派发与 handoff 端点仍返回带错误码的 `501`。
+实现说明见 [`docs/coordinator/10-nodes.md`](docs/coordinator/10-nodes.md) 与
+[`docs/coordinator/11-tasks.md`](docs/coordinator/11-tasks.md)。

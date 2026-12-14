@@ -8,11 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
-	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/store"
 )
 
@@ -26,8 +24,7 @@ func newTaskServer(t *testing.T) (*Server, *store.DB) {
 		t.Fatalf("Migrate: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	resSvc := results.New(results.Deps{Store: db})
-	return New(Deps{Store: db, Results: resSvc, IDs: id.New(), Version: "test"}), db
+	return New(Deps{Store: db, IDs: id.New(), Version: "test"}), db
 }
 
 func doJSON(t *testing.T, srv *Server, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -239,84 +236,5 @@ func TestCreateTaskParentValidation(t *testing.T) {
 	}
 	if body := decode[errorBody](t, rec); body.Error.Code != "parent_not_found" {
 		t.Fatalf("code = %q", body.Error.Code)
-	}
-}
-
-func TestReportAttemptResult(t *testing.T) {
-	srv, db := newTaskServer(t)
-	ctx := context.Background()
-	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, nil)
-	created := decode[taskCreatedResponse](t, rec)
-
-	if err := db.UpsertNode(ctx, domain.Node{
-		ID: "node-a", Status: domain.NodeHealthy, MaxConcurrent: 4, Weight: 1,
-		LastHeartbeat: time.Now().UTC(), RegisteredAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for _, state := range []domain.TaskState{domain.TaskScheduled, domain.TaskDispatching} {
-		cur, err := db.GetTask(ctx, domain.TaskID(created.ID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := db.UpdateTask(ctx, cur.ID, cur.Version, func(tt *domain.Task) error {
-			tt.State = state
-			if state == domain.TaskDispatching {
-				tt.Attempts = 1
-				node := domain.NodeID("node-a")
-				tt.AssignedNode = &node
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.CreateAttempt(ctx, domain.Attempt{
-		ID: "att_1", TaskID: domain.TaskID(created.ID), Number: 1, NodeID: "node-a",
-		State: domain.AttemptDispatching, IdempotencyKey: created.ID + ":1",
-		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	body := `{"status":"succeeded","summary":"done","usage":{"total_tokens":12},"session_id":"ses_1","turn_id":"turn_1"}`
-	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/attempts/att_1/result", body, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("report status = %d body = %s", rec.Code, rec.Body.String())
-	}
-	var reported struct {
-		Task   taskView           `json:"task"`
-		Result *domain.TaskResult `json:"result"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &reported); err != nil {
-		t.Fatal(err)
-	}
-	if reported.Task.State != domain.TaskSucceeded || reported.Result == nil || reported.Result.Summary != "done" {
-		t.Fatalf("reported = %+v", reported)
-	}
-	if reported.Task.Result == nil || reported.Task.Result.Usage.TotalTokens != 12 {
-		t.Fatalf("task result = %+v", reported.Task.Result)
-	}
-
-	// A duplicate report is idempotent and must not schedule a retry.
-	before := reported.Task.Version
-	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/attempts/att_1/result", body, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("duplicate status = %d body = %s", rec.Code, rec.Body.String())
-	}
-	again := decode[map[string]taskView](t, rec)["task"]
-	if again.Version != before || again.State != domain.TaskSucceeded {
-		t.Fatalf("duplicate changed task: %+v", again)
-	}
-
-	bad := doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/attempts/att_1/result",
-		`{"status":"exploded"}`, nil)
-	if bad.Code != http.StatusBadRequest {
-		t.Fatalf("bad status = %d", bad.Code)
-	}
-	missing := doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/attempts/att_missing/result",
-		`{"status":"succeeded"}`, nil)
-	if missing.Code != http.StatusNotFound {
-		t.Fatalf("missing attempt status = %d body = %s", missing.Code, missing.Body.String())
 	}
 }

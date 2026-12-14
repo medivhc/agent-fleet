@@ -163,53 +163,6 @@ UPDATE tasks
 	return t, nil
 }
 
-// UpdateTaskWithEvent is UpdateTask plus one event in the same transaction. It
-// is the write path for result aggregation and retry promotion, where a state
-// change without its event would leave SSE subscribers and recovery blind.
-func (d *DB) UpdateTaskWithEvent(ctx context.Context, id domain.TaskID, expectVersion int64, fn func(*domain.Task) error, event domain.TaskEvent) (domain.Task, error) {
-	tx, err := d.write.BeginTx(ctx, nil)
-	if err != nil {
-		return domain.Task{}, fmt.Errorf("store.UpdateTaskWithEvent %s: begin: %w", id, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	t, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = ?`, string(id)))
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Task{}, fmt.Errorf("store.UpdateTaskWithEvent %s: %w", id, domain.ErrNotFound)
-	}
-	if err != nil {
-		return domain.Task{}, fmt.Errorf("store.UpdateTaskWithEvent %s: %w", id, err)
-	}
-	if t.Version != expectVersion {
-		return domain.Task{}, fmt.Errorf("store.UpdateTaskWithEvent %s: version %d, expected %d: %w", id, t.Version, expectVersion, domain.ErrConflict)
-	}
-
-	oldState := t.State
-	if err := fn(&t); err != nil {
-		return domain.Task{}, err
-	}
-	if t.State != oldState && !domain.CanTransition(oldState, t.State) {
-		return domain.Task{}, fmt.Errorf("store.UpdateTaskWithEvent %s: %w: %s -> %s", id, domain.ErrInvalidTransition, oldState, t.State)
-	}
-	t.Version = expectVersion + 1
-	t.UpdatedAt = time.Now().UTC()
-
-	if err := updateTaskTx(ctx, tx, t, expectVersion); err != nil {
-		return domain.Task{}, err
-	}
-	event.TaskID = id
-	if event.CreatedAt.IsZero() {
-		event.CreatedAt = t.UpdatedAt
-	}
-	if _, err := insertEventTx(ctx, tx, id, event.AttemptID, event.Type, event.Payload, event.CreatedAt); err != nil {
-		return domain.Task{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.Task{}, fmt.Errorf("store.UpdateTaskWithEvent %s: commit: %w", id, err)
-	}
-	return t, nil
-}
-
 // postOrder returns task ids in depth-first post-order (children first).
 func postOrder(ctx context.Context, tx *sql.Tx, id domain.TaskID) ([]domain.TaskID, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM tasks WHERE parent_id = ? ORDER BY created_at ASC, id ASC`, string(id))
