@@ -1,0 +1,7 @@
+/agent-fleet
+/agent-fleet.exe
+*.db
+*.db-wal
+*.db-shm
+coverage.out
+.agent-fleet/

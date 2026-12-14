@@ -1,0 +1,43 @@
+// Package store is the only persistence entry point. Business modules never
+// issue SQL directly; they call Store. The SQLite implementation lands here in
+// W-10/W-11; W-02 only wires open/migrate/close and leaves repositories as
+// explicit TODO stubs.
+package store
+
+import (
+	"context"
+	"time"
+
+	"github.com/medivhc/agent-fleet/internal/domain"
+)
+
+// Store is the persistence contract from §4.5.
+//
+// CreateTask must check/write idempotency_keys in the same transaction and
+// return the existing task with created=false on a hit.
+type Store interface {
+	Migrate(ctx context.Context) error
+	Close() error
+
+	// nodes
+	UpsertNode(ctx context.Context, n domain.Node) error
+	GetNode(ctx context.Context, id domain.NodeID) (domain.Node, error)
+	ListNodes(ctx context.Context) ([]domain.Node, error)
+	UpdateNodeHealth(ctx context.Context, id domain.NodeID, h domain.NodeHealth) error
+
+	// tasks / attempts
+	CreateTask(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord) (task domain.Task, created bool, err error)
+	GetTask(ctx context.Context, id domain.TaskID) (domain.Task, error)
+	ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Task, string, error)
+	ClaimRunnable(ctx context.Context, now time.Time, limit int, owner string, ttl time.Duration) ([]domain.Claim, error)
+	UpdateTask(ctx context.Context, id domain.TaskID, expectVersion int64, fn func(*domain.Task) error) error
+	CreateAttempt(ctx context.Context, a domain.Attempt) error
+	UpdateAttempt(ctx context.Context, a domain.Attempt, expectState domain.AttemptState) error
+	FinishAttempt(ctx context.Context, a domain.Attempt, r domain.TaskResult) error
+	AppendTaskEvent(ctx context.Context, e domain.TaskEvent) (int64, error)
+	ListTaskEvents(ctx context.Context, id domain.TaskID, after int64, limit int) ([]domain.TaskEvent, int64, error)
+	PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord) error
+	GetIdempotency(ctx context.Context, scope, key string) (domain.IdempotencyRecord, error)
+	CreateMigration(ctx context.Context, m domain.Migration) error
+	UpdateMigration(ctx context.Context, m domain.Migration) error
+}
