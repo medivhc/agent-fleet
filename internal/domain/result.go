@@ -58,6 +58,7 @@ type TaskResult struct {
 	Runtime    *RuntimeRef     `json:"runtime,omitempty"`
 	Children   []ChildResult   `json:"children,omitempty"`
 	Attempt    int             `json:"attempt"`
+	Truncated  bool            `json:"truncated,omitempty"`
 	FinishedAt time.Time       `json:"finished_at"`
 }
 

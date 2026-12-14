@@ -25,6 +25,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/id"
 	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
+	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/runtime"
 	"github.com/medivhc/agent-fleet/internal/runtime/agentruntime"
 	"github.com/medivhc/agent-fleet/internal/store"
@@ -154,11 +155,39 @@ func runCoord(args []string) error {
 		prober.Run(ctx)
 	}()
 
-	// >>> W-11/W-12 TODO: acquire <data_dir>/coordinator.lock, take the
-	// coordinator lease, and start the scheduler/dispatcher/reconciler.
+	resSvc := results.New(results.Deps{
+		Store:       db,
+		Clock:       clock.System{},
+		BaseBackoff: cfg.Retry.BaseBackoff.Std(),
+		MaxBackoff:  cfg.Retry.MaxBackoff.Std(),
+		Jitter:      cfg.Retry.Jitter,
+	})
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		ticker := time.NewTicker(cfg.ReconcileInterval.Std())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				n, err := resSvc.PromoteDueRetries(ctx, cfg.MaxRunningTasks)
+				if err != nil {
+					log.Warn("retry promotion incomplete", "err", err)
+				} else if n > 0 {
+					log.Info("promoted retry tasks", "count", n)
+				}
+			}
+		}
+	}()
+
+	// >>> W-12 TODO: acquire <data_dir>/coordinator.lock, take the coordinator
+	// lease, and start the scheduler/dispatcher/reconciler claim loop.
 	handler := api.New(api.Deps{
 		Store:    db,
 		Registry: reg,
+		Results:  resSvc,
 		Clock:    clock.System{},
 		IDs:      id.New(),
 		Version:  version,
@@ -182,6 +211,7 @@ func runCoord(args []string) error {
 	case err := <-errCh:
 		stop()
 		<-proberDone
+		<-retryDone
 		return fmt.Errorf("coord: serve: %w", err)
 	case <-ctx.Done():
 	}
@@ -193,6 +223,7 @@ func runCoord(args []string) error {
 		return fmt.Errorf("coord: shutdown: %w", err)
 	}
 	<-proberDone
+	<-retryDone
 	log.Info("coord stopped")
 	return nil
 }
