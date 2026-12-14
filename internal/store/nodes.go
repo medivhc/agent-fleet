@@ -14,7 +14,7 @@ import (
 // nodeColumns is the canonical SELECT/INSERT column order. Keep it in sync
 // with scanNode and the nodes DDL in migrations/0001_init.sql.
 const nodeColumns = `id, endpoint, status, version, platform, capabilities_json,
-	labels_json, max_concurrent, running, queued, load, latency_ms,
+	labels_json, max_concurrent, weight, running, queued, load, latency_ms,
 	failure_count, cooldown_until, last_heartbeat, registered_at, updated_at,
 	token_ref`
 
@@ -38,16 +38,17 @@ func (d *DB) UpsertNode(ctx context.Context, n domain.Node) error {
 
 	_, err = d.write.ExecContext(ctx, `
 INSERT INTO nodes (`+nodeColumns+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     endpoint          = excluded.endpoint,
     capabilities_json = excluded.capabilities_json,
     labels_json       = excluded.labels_json,
     max_concurrent    = excluded.max_concurrent,
+    weight            = excluded.weight,
     token_ref         = excluded.token_ref,
     updated_at        = excluded.updated_at`,
 		string(n.ID), n.Endpoint, string(n.Status), n.Version, n.Platform, caps, labels,
-		n.MaxConcurrent, n.Running, n.Queued, n.Load, n.LatencyMS, n.FailureCount,
+		n.MaxConcurrent, n.Weight, n.Running, n.Queued, n.Load, n.LatencyMS, n.FailureCount,
 		nullTime(n.CooldownUntil), millis(n.LastHeartbeat), millis(n.RegisteredAt),
 		millis(n.UpdatedAt), n.TokenRef,
 	)
@@ -143,7 +144,7 @@ func scanNode(s scanner) (domain.Node, error) {
 	)
 	if err := s.Scan(
 		&n.ID, &n.Endpoint, &n.Status, &n.Version, &n.Platform, &caps, &labels,
-		&n.MaxConcurrent, &n.Running, &n.Queued, &n.Load, &n.LatencyMS,
+		&n.MaxConcurrent, &n.Weight, &n.Running, &n.Queued, &n.Load, &n.LatencyMS,
 		&n.FailureCount, &cooldown, &lastBeat, &registered, &updated, &n.TokenRef,
 	); err != nil {
 		return domain.Node{}, err

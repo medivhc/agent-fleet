@@ -1,0 +1,240 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/id"
+	"github.com/medivhc/agent-fleet/internal/store"
+)
+
+func newTaskServer(t *testing.T) (*Server, *store.DB) {
+	t.Helper()
+	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "api.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return New(Deps{Store: db, IDs: id.New(), Version: "test"}), db
+}
+
+func doJSON(t *testing.T, srv *Server, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
+	t.Helper()
+	var out T
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	return out
+}
+
+const taskBody = `{
+  "goal": "fix the login endpoint",
+  "acceptance": "tests pass",
+  "capabilities": {"required": {"os": "linux"}},
+  "timeout": "10m",
+  "metadata": {"issuer": "spoofed", "zone": "lan"}
+}`
+
+func TestCreateGetAndListTask(t *testing.T) {
+	srv, _ := newTaskServer(t)
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, map[string]string{
+		"X-Fleet-Issuer": "platoon",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+	if created.ID == "" || created.State != domain.TaskQueued || created.Issuer != "platoon" {
+		t.Fatalf("created = %+v", created)
+	}
+
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	detail := decode[taskDetailResponse](t, rec)
+	if detail.Task.Goal != "fix the login endpoint" {
+		t.Fatalf("task = %+v", detail.Task)
+	}
+	if detail.Task.Metadata["issuer"] != "" {
+		t.Fatalf("body issuer leaked into metadata: %+v", detail.Task.Metadata)
+	}
+
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d", rec.Code)
+	}
+	list := decode[listTasksResponse](t, rec)
+	if len(list.Tasks) != 1 || list.Tasks[0].ID != created.ID {
+		t.Fatalf("list = %+v", list)
+	}
+
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/tsk_missing", "", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing status = %d", rec.Code)
+	}
+}
+
+func TestCreateTaskIdempotencyAndValidation(t *testing.T) {
+	srv, _ := newTaskServer(t)
+	headers := map[string]string{"Idempotency-Key": "k1", "X-Fleet-Issuer": "ci"}
+
+	first := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, headers)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first status = %d body = %s", first.Code, first.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, first)
+
+	replay := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, headers)
+	if replay.Code != http.StatusOK {
+		t.Fatalf("replay status = %d body = %s", replay.Code, replay.Body.String())
+	}
+	if again := decode[taskCreatedResponse](t, replay); again.ID != created.ID {
+		t.Fatalf("replay id = %s, want %s", again.ID, created.ID)
+	}
+
+	conflict := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"different"}`, headers)
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("conflict status = %d body = %s", conflict.Code, conflict.Body.String())
+	}
+	if body := decode[errorBody](t, conflict); body.Error.Code != "idempotency_conflict" {
+		t.Fatalf("conflict code = %q", body.Error.Code)
+	}
+
+	unknown := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"x","oops":true}`, nil)
+	if unknown.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status = %d", unknown.Code)
+	}
+	empty := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"   "}`, nil)
+	if empty.Code != http.StatusBadRequest {
+		t.Fatalf("empty goal status = %d", empty.Code)
+	}
+	badTimeout := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"x","timeout":"soon"}`, nil)
+	if badTimeout.Code != http.StatusBadRequest {
+		t.Fatalf("bad timeout status = %d", badTimeout.Code)
+	}
+}
+
+func TestCancelAndRetryTask(t *testing.T) {
+	srv, db := newTaskServer(t)
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, nil)
+	created := decode[taskCreatedResponse](t, rec)
+
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/cancel", "", nil)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("cancel status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if n := decode[map[string]int](t, rec)["cancelled_tasks"]; n != 1 {
+		t.Fatalf("cancelled_tasks = %d", n)
+	}
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/cancel", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second cancel status = %d", rec.Code)
+	}
+
+	task, err := db.GetTask(context.Background(), domain.TaskID(created.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State != domain.TaskCancelled {
+		t.Fatalf("state = %s", task.State)
+	}
+
+	// Retry is only legal from failed/awaiting_human.
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/retry", "", nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("retry cancelled status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	failed := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"will fail"}`, nil)
+	failedTask := decode[taskCreatedResponse](t, failed)
+	if err := db.UpdateTask(context.Background(), domain.TaskID(failedTask.ID), 1, func(t *domain.Task) error {
+		t.State = domain.TaskFailed
+		t.LastError = &domain.TaskError{Code: "provider_error", Message: "boom"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+failedTask.ID+"/retry", "", map[string]string{
+		"X-Fleet-Issuer": "alice",
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("retry status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	body := decode[map[string]any](t, rec)
+	if body["state"] != string(domain.TaskQueued) {
+		t.Fatalf("retry body = %+v", body)
+	}
+}
+
+func TestTaskEventsSSEReplaysAndCloses(t *testing.T) {
+	srv, _ := newTaskServer(t)
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, nil)
+	created := decode[taskCreatedResponse](t, rec)
+	doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/cancel", "", nil)
+
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID+"/events", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("events status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("content type = %q", ct)
+	}
+	raw := rec.Body.String()
+	if !strings.Contains(raw, "event: task.created") || !strings.Contains(raw, "event: task.cancelled") {
+		t.Fatalf("events body = %s", raw)
+	}
+	if !strings.Contains(raw, "id: 1") {
+		t.Fatalf("missing event id: %s", raw)
+	}
+
+	// Last-Event-ID skips already delivered events.
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID+"/events", "", map[string]string{
+		"Last-Event-ID": "1",
+	})
+	if strings.Contains(rec.Body.String(), "event: task.created") {
+		t.Fatalf("replayed before cursor: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "event: task.cancelled") {
+		t.Fatalf("missing tail event: %s", rec.Body.String())
+	}
+
+	bad := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID+"/events", "", map[string]string{
+		"Last-Event-ID": "nope",
+	})
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("bad cursor status = %d", bad.Code)
+	}
+}
+
+func TestCreateTaskParentValidation(t *testing.T) {
+	srv, _ := newTaskServer(t)
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"child","parent_id":"tsk_missing"}`, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if body := decode[errorBody](t, rec); body.Error.Code != "parent_not_found" {
+		t.Fatalf("code = %q", body.Error.Code)
+	}
+}

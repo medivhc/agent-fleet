@@ -1,0 +1,96 @@
+# W-11 任务模型与路由（实现说明）
+
+> 对应设计：[`docs/DESIGN.md`](../DESIGN.md) §4.5、§5、§7、§12。
+> 状态：2026-12-14 实现；任务 CRUD、幂等、取消/重试、事件流与纯路由选择器已就位。
+> 自动 claim/派发循环按设计归属 W-12（见 §7）。
+
+## 1. 已实现
+
+| 能力 | 位置 |
+|---|---|
+| tasks / task_attempts / task_events 事务仓储 | `internal/store/tasks.go` |
+| 取消任务树 + 重试 | `internal/store/task_ops.go` |
+| 纯路由选择器（§7.2/§7.3/§7.4） | `internal/routing/router.go` |
+| 任务 API（创建/列表/详情/attempt/事件/取消/重试） | `internal/api/tasks.go` |
+| 节点权重持久化 | `migrations/0002_node_weight.sql` |
+| 路由单测 | `internal/routing/router_test.go` |
+| 仓储/API 单测 | `internal/store/tasks_test.go`、`internal/api/tasks_test.go` |
+
+## 2. 任务仓储
+
+- `CreateTask` 在**同一事务**内写 task、`task.created` 事件与
+  `idempotency_keys`；同 key + 同请求 hash 返回原 task（`created=false`），
+  不同 hash 返回 `domain.ErrIdempotencyConflict`。
+- `UpdateTask` 用 `version` 做 CAS，并在写入前校验 §5.2 状态转换表。
+- `CancelTask` 在一个事务内深度优先后序取消整棵子树（先子后父），
+  只跳过 `succeeded/failed/cancelled`；`awaiting_human` 仍可取消。
+  `dispatching/running` attempt 直接置 `lost`；runtime 侧取消由 W-12 派发器负责。
+- `RetryTask` 仅接受 `failed/awaiting_human`，回到 `queued`、清 error/result/
+  session/lease；attempt 预算耗尽时把 `max_attempts` 提升到 `attempts+1`，
+  保持 `attempt_no` 单调且不撞 `UNIQUE(task_id, attempt_no)`。
+- 列表分页使用 `(created_at, id)` 游标，`after` 不存在返回 `domain.ErrNotFound`。
+
+## 3. 路由
+
+`routing.Route` 无副作用，只依赖 domain：
+
+1. **硬过滤**：`healthy/degraded`；`cooldown_until` 未到淘汰；
+   Required 能力集合匹配；`running+queued < max_concurrent`。
+2. **打分**（§7.3）：
+   `0.45*capacity + 0.20*health + 0.15*latency + 0.10*affinity + 0.10*preference`，
+   再乘 `0.5 + 0.5*weight`；`degraded` 的 health 记 0。
+3. **确定性平局**：FNV-1a(`task_id:attempt`) 取模 10000，最后按 node id。
+4. 无候选返回 `domain.ErrNoCandidate`。
+
+能力值按逗号拆分为集合；Required 的 `*` 只要求 key 存在。会话亲和仅在
+`runtime_session_id` + `assigned_node` 同时存在且未设置 `metadata.new_session=true`
+时生效；`metadata.zone` 命中 node `labels.zone` 得 0.5。
+
+## 4. HTTP API
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| POST | `/v1/tasks` | `201`；`Idempotency-Key` 命中 `200`；冲突 `409 idempotency_conflict` |
+| GET | `/v1/tasks` | `state`/`parent_id`/`issuer`/`limit`/`after`，返回 `next_after` |
+| GET | `/v1/tasks/{id}` | task + attempts（不含 transcript） |
+| GET | `/v1/tasks/{id}/attempts` | attempt 历史 |
+| GET | `/v1/tasks/{id}/events` | SSE；`Last-Event-ID`（或 `after`）回放，终态后关闭 |
+| POST | `/v1/tasks/{id}/cancel` | `202 {"cancelled_tasks":N}`；已终态 `200` |
+| POST | `/v1/tasks/{id}/retry` | `202`；仅 failed/awaiting_human，否则 `409 invalid_transition` |
+
+- 请求体上限 1 MiB，goal+acceptance 上限 256 KiB，未知字段严格拒绝。
+- `issuer` 取 `X-Fleet-Issuer`，缺省 `api`；body 里的 `metadata.issuer` 被忽略。
+- 错误体沿用 §12.1 形状；错误码新增 `parent_not_found`、`invalid_cursor`、
+  `invalid_transition`、`queue_full`（预留）、`task_service_unavailable`。
+- SSE 每 15s 发 `: keepalive`；`Last-Event-ID` 非整数返回 `400 invalid_request`。
+
+## 5. 数据模型补充
+
+W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
+新增 `weight REAL NOT NULL DEFAULT 1`。`UpsertNode` 会刷新静态字段
+（endpoint/capabilities/labels/max_concurrent/weight/token_ref），但保留
+运行时健康状态，重启不会把所有节点打回 `pending`。
+
+## 6. 测试
+
+- `go test ./internal/store/...`：创建/幂等 replay+conflict、游标分页、版本 CAS、
+  合法/非法状态转换、attempt CAS、事件序号、取消子树、人工重试。
+- `go test ./internal/routing/...`：容量、能力硬过滤、`*`、满载、会话/zone 亲和、
+  `new_session`、preference、weight、degraded、平局确定性。
+- `go test ./internal/api/...`：创建/读取/列表、幂等、严格解码、取消、重试、
+  SSE 回放与 cursor、父任务校验。
+
+## 7. 未完成 / 后续
+
+- **自动路由与 claim 循环**：`scheduler.Start/Enqueue` 仍返回 `ErrNotImplemented`，
+  `Store.ClaimRunnable` 仍是显式 stub。设计中的 claim 事务要同时创建 attempt 并写
+  `task.routed`，与 W-12 的 dispatch/lease/CAS 强耦合，因此留到 W-12 一起实现，
+  避免先落下与派发不一致的半套 claim 语义。
+- **runtime 取消**：`CancelTask` 只落库并把 active attempt 标 `lost`；调用
+  `POST /v1/sessions/{id}/cancel` 属于 W-12 派发器。
+- **HTTP 认证**：仍只有 loopback 允许启动 `coord`；bearer token 与
+  `X-Request-ID` 中间件留待认证工作项（W-10 已记录）。
+- **队列上限**：`queue_full` 错误路径已在 API 映射，但 `MaxQueue` 计数尚未接入
+  `CreateTask`，等 claim 循环确定背压位置后一起实现。
+- **事件保留/截断**：SSE 已支持 cursor，但 `X-Fleet-Replay-Truncated` 需要事件清理
+  策略（W-12/W-15）。

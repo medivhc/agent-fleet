@@ -28,6 +28,7 @@ type Node struct {
 	Capabilities  map[string]string `json:"capabilities"`
 	Labels        map[string]string `json:"labels"`
 	MaxConcurrent int               `json:"max_concurrent"`
+	Weight        float64           `json:"weight"`
 	Running       int               `json:"running"`
 	Queued        int               `json:"queued"`
 	Load          float64           `json:"load"`       // 0..1, computed by the coordinator

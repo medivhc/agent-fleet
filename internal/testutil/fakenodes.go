@@ -15,6 +15,7 @@ func Node(id string, mut ...func(*domain.Node)) domain.Node {
 		Capabilities:  map[string]string{"os": "linux", "arch": "amd64"},
 		Labels:        map[string]string{},
 		MaxConcurrent: 4,
+		Weight:        1,
 		LastHeartbeat: time.Unix(0, 0).UTC(),
 		RegisteredAt:  time.Unix(0, 0).UTC(),
 		UpdatedAt:     time.Unix(0, 0).UTC(),

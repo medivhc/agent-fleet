@@ -22,6 +22,7 @@ type Deps struct {
 	Scheduler scheduler.Service
 	Registry  registry.Registry
 	Clock     domain.Clock
+	IDs       domain.IDGenerator
 	Version   string
 }
 
@@ -47,9 +48,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("POST /v1/nodes/{id}/drain", s.handleDrainNode)
 	s.mux.HandleFunc("POST /v1/nodes/{id}/resume", s.handleResumeNode)
+	s.mux.HandleFunc("POST /v1/tasks", s.handleCreateTask)
+	s.mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
+	s.mux.HandleFunc("GET /v1/tasks/{id}", s.handleGetTask)
+	s.mux.HandleFunc("GET /v1/tasks/{id}/attempts", s.handleListAttempts)
+	s.mux.HandleFunc("GET /v1/tasks/{id}/events", s.handleTaskEvents)
+	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.handleCancelTask)
+	s.mux.HandleFunc("POST /v1/tasks/{id}/retry", s.handleRetryTask)
 
-	// >>> W-11 TODO: POST/GET /v1/tasks, GET /v1/tasks/{id}, cancel/retry, events/SSE
-	// >>> W-12 TODO: task result/attempt summaries
+	// >>> W-12 TODO: dispatch/reconcile, result aggregation, streaming transcripts
+	// >>> W-13 TODO: handoff
 	s.mux.HandleFunc("/v1/", s.handleNotImplemented)
 }
 
