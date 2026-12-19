@@ -67,7 +67,7 @@ func TestCreateTaskAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Goal != task.Goal || stored.Timeout != task.Timeout {
+	if stored.Goal != task.Goal || stored.Timeout != task.Timeout || stored.MaxInfraFailures != domain.DefaultMaxInfraFailures || stored.InfraFailures != 0 {
 		t.Fatalf("stored = %+v", stored)
 	}
 	if stored.Capabilities.Required["os"] != "linux" || stored.Metadata["zone"] != "lan" {
@@ -373,6 +373,7 @@ func TestRetryTaskManual(t *testing.T) {
 	msg := "provider exploded"
 	if err := db.UpdateTask(ctx, task.ID, 1, func(t *domain.Task) error {
 		t.State = domain.TaskFailed
+		t.InfraFailures = 3
 		t.LastError = &domain.TaskError{Code: "provider_error", Message: msg}
 		return nil
 	}); err != nil {
@@ -383,14 +384,14 @@ func TestRetryTaskManual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RetryTask: %v", err)
 	}
-	if got.State != domain.TaskQueued || got.MaxAttempts != 4 || got.LastError != nil {
+	if got.State != domain.TaskQueued || got.MaxAttempts != 4 || got.InfraFailures != 0 || got.LastError != nil {
 		t.Fatalf("retried task = %+v", got)
 	}
 	stored, err := db.GetTask(ctx, task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.State != domain.TaskQueued || stored.MaxAttempts != 4 || stored.LastError != nil {
+	if stored.State != domain.TaskQueued || stored.MaxAttempts != 4 || stored.InfraFailures != 0 || stored.LastError != nil {
 		t.Fatalf("stored = %+v", stored)
 	}
 

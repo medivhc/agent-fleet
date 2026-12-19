@@ -112,10 +112,10 @@ func (d *DB) RetryTask(ctx context.Context, id domain.TaskID, actor string) (dom
 	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE tasks
-   SET state = ?, state_reason = ?, max_attempts = ?, assigned_node = NULL,
-       runtime_session_id = '', runtime_turn_id = '', result_json = NULL,
-       last_error_json = NULL, next_attempt_at = NULL, lease_owner = '',
-       lease_until = NULL, started_at = NULL, finished_at = NULL,
+   SET state = ?, state_reason = ?, max_attempts = ?, infra_failures = 0,
+       assigned_node = NULL, runtime_session_id = '', runtime_turn_id = '',
+       result_json = NULL, last_error_json = NULL, next_attempt_at = NULL,
+       lease_owner = '', lease_until = NULL, started_at = NULL, finished_at = NULL,
        version = version + 1, updated_at = ?
  WHERE id = ? AND version = ?`,
 		string(domain.TaskQueued), "manual retry by "+actor, t.MaxAttempts, millis(now),
@@ -153,6 +153,7 @@ UPDATE tasks
 	t.RuntimeTurnID = ""
 	t.Result = nil
 	t.LastError = nil
+	t.InfraFailures = 0
 	t.NextAttemptAt = nil
 	t.LeaseOwner = ""
 	t.LeaseUntil = nil

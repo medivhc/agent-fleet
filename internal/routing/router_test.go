@@ -142,6 +142,29 @@ func TestRouteNewSessionDisablesPin(t *testing.T) {
 	}
 }
 
+func TestRouteSoftAvoidsFailedNode(t *testing.T) {
+	task := baseTask()
+	task.LastError = &domain.TaskError{Code: "node_unreachable", NodeID: "node-a"}
+
+	// node-a would otherwise win on weight; a failed node is avoided when
+	// another eligible candidate exists.
+	heavy := healthy("node-a")
+	heavy.Weight = 10
+	if d := route(t, task, heavy, healthy("node-b")); d.NodeID != "node-b" {
+		t.Fatalf("node = %s, want node-b", d.NodeID)
+	}
+	// Soft avoidance falls back to the failed node when it is the only one.
+	if d := route(t, task, heavy); d.NodeID != "node-a" {
+		t.Fatalf("sole candidate = %s, want node-a", d.NodeID)
+	}
+	// Avoidance also works when the failed node is degraded but still eligible.
+	degraded := healthy("node-a")
+	degraded.Status = domain.NodeDegraded
+	if d := route(t, task, degraded, healthy("node-c")); d.NodeID != "node-c" {
+		t.Fatalf("node = %s, want node-c", d.NodeID)
+	}
+}
+
 func TestRoutePreferenceAndWeight(t *testing.T) {
 	task := baseTask()
 	task.Capabilities.Preferred = map[string]string{"model": "terra"}

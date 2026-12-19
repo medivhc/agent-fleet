@@ -92,7 +92,6 @@ func (r *weighted) Route(_ context.Context, t domain.Task, nodes []domain.Node, 
 	preferred := t.Capabilities.Preferred
 	newSession := strings.EqualFold(t.Metadata["new_session"], "true")
 
-	maxWeight := 0.0
 	eligible := make([]domain.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if n.Status != domain.NodeHealthy && n.Status != domain.NodeDegraded {
@@ -107,13 +106,31 @@ func (r *weighted) Route(_ context.Context, t domain.Task, nodes []domain.Node, 
 		if n.MaxConcurrent > 0 && n.Running+n.Queued >= n.MaxConcurrent {
 			continue
 		}
-		if n.Weight > maxWeight {
-			maxWeight = n.Weight
-		}
 		eligible = append(eligible, n)
 	}
 	if len(eligible) == 0 {
 		return RouteDecision{}, fmt.Errorf("routing.Route: %w", domain.ErrNoCandidate)
+	}
+
+	// §9.4: softly avoid the node that just failed this task. It remains a
+	// fallback when it is the only eligible candidate.
+	if t.LastError != nil && t.LastError.NodeID != "" && len(eligible) > 1 {
+		without := make([]domain.Node, 0, len(eligible)-1)
+		for _, n := range eligible {
+			if n.ID != t.LastError.NodeID {
+				without = append(without, n)
+			}
+		}
+		if len(without) > 0 {
+			eligible = without
+		}
+	}
+
+	maxWeight := 0.0
+	for _, n := range eligible {
+		if n.Weight > maxWeight {
+			maxWeight = n.Weight
+		}
 	}
 
 	tie := hashTieBreak(t.ID, attempt)

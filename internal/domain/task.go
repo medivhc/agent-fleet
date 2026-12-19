@@ -38,6 +38,10 @@ type CapabilityRequest struct {
 	Preferred map[string]string `json:"preferred,omitempty"`
 }
 
+// DefaultMaxInfraFailures is the independent infrastructure failure budget
+// used when max_infra_failures is omitted (§9.4).
+const DefaultMaxInfraFailures = 5
+
 // Task is the durable task record. Attempts is monotonic; attempt_no starts
 // at 1 and MaxAttempts must be >= 1.
 type Task struct {
@@ -56,6 +60,8 @@ type Task struct {
 	StateReason      string
 	Attempts         int
 	MaxAttempts      int
+	InfraFailures    int           // attempts that failed on node/transport infrastructure (§9.4)
+	MaxInfraFailures int           // independent infrastructure failure budget (default 5)
 	Timeout          time.Duration // per-attempt wall clock limit
 	ResultFormat     string        // text|json
 	Aggregation      string        // none|all_success|any_success|quorum

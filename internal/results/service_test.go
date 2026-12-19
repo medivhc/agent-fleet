@@ -275,6 +275,194 @@ func TestReportFailureExhausted(t *testing.T) {
 	}
 }
 
+func updateStoredTask(t *testing.T, db storeDB, id domain.TaskID, fn func(*domain.Task)) {
+	t.Helper()
+	cur, err := db.GetTask(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateTask(context.Background(), id, cur.Version, func(task *domain.Task) error {
+		fn(task)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReportInfraFailureBudgetAndRetryRoutingState(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	t.Run("infra failure increments budget and clears dead session", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_infra", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 5
+			tt.MaxInfraFailures = 3
+			tt.RuntimeSessionID = "ses_old"
+			tt.RuntimeTurnID = "turn_old"
+		})
+		rep := results.Report{
+			AttemptID: "att_tsk_infra", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "node_unreachable", Message: "connection refused", Retryable: true},
+		}
+		updated, err := svc.ReportAttempt(ctx, task.ID, rep)
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskRetryWait || updated.InfraFailures != 1 {
+			t.Fatalf("state=%s infra_failures=%d", updated.State, updated.InfraFailures)
+		}
+		if updated.RuntimeSessionID != "" || updated.RuntimeTurnID != "" {
+			t.Fatalf("dead session retained: session=%q turn=%q", updated.RuntimeSessionID, updated.RuntimeTurnID)
+		}
+		if updated.LastError == nil || updated.LastError.NodeID != "node-a" {
+			t.Fatalf("last error = %+v", updated.LastError)
+		}
+		// A duplicate terminal report must not consume a second infra budget.
+		if _, err := svc.ReportAttempt(ctx, task.ID, rep); !errors.Is(err, results.ErrAlreadyFinished) {
+			t.Fatalf("duplicate err = %v", err)
+		}
+		stored, err := db.GetTask(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.InfraFailures != 1 {
+			t.Fatalf("duplicate incremented infra_failures to %d", stored.InfraFailures)
+		}
+	})
+
+	t.Run("session_not_found clears session without infra count", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_sess", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 5
+			tt.RuntimeSessionID = "ses_gone"
+			tt.RuntimeTurnID = "turn_gone"
+		})
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_sess", State: domain.AttemptLost,
+			Error: &domain.TaskError{Code: "session_not_found", Message: "404", Retryable: true},
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskRetryWait || updated.InfraFailures != 0 {
+			t.Fatalf("state=%s infra_failures=%d", updated.State, updated.InfraFailures)
+		}
+		if updated.RuntimeSessionID != "" || updated.RuntimeTurnID != "" {
+			t.Fatalf("session retained: %q/%q", updated.RuntimeSessionID, updated.RuntimeTurnID)
+		}
+	})
+
+	t.Run("business failure keeps session and skips infra budget", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_biz", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 5
+			tt.RuntimeSessionID = "ses_live"
+			tt.RuntimeTurnID = "turn_live"
+		})
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_biz", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "provider_overloaded", Message: "busy", Retryable: true},
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskRetryWait || updated.InfraFailures != 0 {
+			t.Fatalf("state=%s infra_failures=%d", updated.State, updated.InfraFailures)
+		}
+		if updated.RuntimeSessionID != "ses_live" || updated.RuntimeTurnID != "turn_live" {
+			t.Fatalf("session cleared: %q/%q", updated.RuntimeSessionID, updated.RuntimeTurnID)
+		}
+	})
+
+	t.Run("infra budget exhaustion fails infra_exhausted", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_exhaust", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 10
+			tt.MaxInfraFailures = 2
+			tt.InfraFailures = 1
+		})
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_exhaust", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "unavailable", Message: "503", Retryable: true},
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskFailed || updated.InfraFailures != 2 {
+			t.Fatalf("state=%s infra_failures=%d", updated.State, updated.InfraFailures)
+		}
+		if updated.LastError == nil || updated.LastError.Code != "infra_exhausted" ||
+			updated.LastError.Retryable || updated.NextAttemptAt != nil {
+			t.Fatalf("last error=%+v next=%v", updated.LastError, updated.NextAttemptAt)
+		}
+	})
+
+	t.Run("infra exhaustion honors on_exhausted human and manual retry resets", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_human", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 10
+			tt.MaxInfraFailures = 1
+			tt.Metadata = map[string]string{"on_exhausted": "human"}
+		})
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_human", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "rate_limited", Message: "429", Retryable: true},
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskAwaitingHuman || updated.InfraFailures != 1 ||
+			updated.LastError == nil || updated.LastError.Code != "infra_exhausted" {
+			t.Fatalf("awaiting task = state=%s infra=%d err=%+v", updated.State, updated.InfraFailures, updated.LastError)
+		}
+		retried, err := db.RetryTask(ctx, task.ID, "tester")
+		if err != nil {
+			t.Fatalf("RetryTask: %v", err)
+		}
+		if retried.State != domain.TaskQueued || retried.InfraFailures != 0 {
+			t.Fatalf("manual retry = state=%s infra=%d", retried.State, retried.InfraFailures)
+		}
+	})
+
+	t.Run("attempts exhaustion persists the infra count", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_attempts", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 1
+			tt.MaxInfraFailures = 5
+		})
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_attempts", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "internal_error", Message: "500", Retryable: true},
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskFailed || updated.InfraFailures != 1 ||
+			updated.LastError == nil || updated.LastError.Code != "attempts_exhausted" {
+			t.Fatalf("task = state=%s infra=%d err=%+v", updated.State, updated.InfraFailures, updated.LastError)
+		}
+	})
+}
+
 func TestParentAggregationAllSuccess(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0).UTC()
