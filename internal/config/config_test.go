@@ -91,3 +91,89 @@ func TestNodeValidation(t *testing.T) {
 		t.Fatal("expected duplicate id / bad endpoint / zero concurrency to be rejected")
 	}
 }
+
+func TestRuntimeWiringConfigLoadsOverrides(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7421",
+		"data_dir": "`+dir+`",
+		"dispatcher": {
+			"mode": "platoon",
+			"poll_interval": "25ms",
+			"sse_silence_timeout": "12s",
+			"fallback_poll_interval": "3s",
+			"progress_throttle": "250ms"
+		},
+		"auto_migration": {"backoff": "7s", "max_failures": 4},
+		"platoon": {
+			"endpoint": "http://platoon.internal:7430",
+			"token_file": "~/platoon.token",
+			"default_to": "agent-qa",
+			"http_timeout": "4s",
+			"poll": {"initial_delay": "10ms", "max_delay": "100ms", "multiplier": 3, "jitter": 0.5}
+		}
+	}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Dispatcher.Mode != "platoon" || cfg.Dispatcher.PollInterval.Std().String() != "25ms" ||
+		cfg.Dispatcher.SSESilenceTimeout.Std().String() != "12s" ||
+		cfg.Dispatcher.FallbackPollInterval.Std().String() != "3s" ||
+		cfg.Dispatcher.ProgressThrottle.Std().String() != "250ms" {
+		t.Fatalf("dispatcher config = %+v", cfg.Dispatcher)
+	}
+	if cfg.AutoMigration.Backoff.Std().String() != "7s" || cfg.AutoMigration.MaxFailures != 4 {
+		t.Fatalf("auto_migration config = %+v", cfg.AutoMigration)
+	}
+	if cfg.Platoon.Endpoint != "http://platoon.internal:7430" ||
+		cfg.Platoon.DefaultTo != "agent-qa" ||
+		cfg.Platoon.HTTPTimeout.Std().String() != "4s" ||
+		cfg.Platoon.Poll.InitialDelay.Std().String() != "10ms" ||
+		cfg.Platoon.Poll.MaxDelay.Std().String() != "100ms" ||
+		cfg.Platoon.Poll.Multiplier != 3 || cfg.Platoon.Poll.Jitter != 0.5 {
+		t.Fatalf("platoon config = %+v", cfg.Platoon)
+	}
+	if filepath.Base(cfg.Platoon.TokenFile) != "platoon.token" || !filepath.IsAbs(cfg.Platoon.TokenFile) {
+		t.Fatalf("platoon token_file not expanded: %q", cfg.Platoon.TokenFile)
+	}
+}
+
+func TestRuntimeWiringConfigValidation(t *testing.T) {
+	base := `"coordinator_id":"fleet-test","listen":"127.0.0.1:7420","data_dir":"` + t.TempDir() + `"`
+	cases := map[string]string{
+		"bad dispatcher mode":         `{` + base + `,"dispatcher":{"mode":"other"}}`,
+		"zero sse silence":            `{` + base + `,"dispatcher":{"sse_silence_timeout":"0s"}}`,
+		"negative poll":               `{` + base + `,"dispatcher":{"poll_interval":"-1s"}}`,
+		"bad auto migration":          `{` + base + `,"auto_migration":{"backoff":"0s","max_failures":0}}`,
+		"platoon mode needs endpoint": `{` + base + `,"dispatcher":{"mode":"platoon"}}`,
+		"bad platoon endpoint":        `{` + base + `,"platoon":{"endpoint":"ftp://platoon"}}`,
+		"bad platoon poll":            `{` + base + `,"platoon":{"poll":{"initial_delay":"10s","max_delay":"1s","multiplier":0.5,"jitter":2}}}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, body)); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestPlatoonEnvOverrides(t *testing.T) {
+	t.Setenv("AGENT_FLEET_PLATOON_ENDPOINT", "http://platoon.env:8000")
+	t.Setenv("AGENT_FLEET_PLATOON_TOKEN_FILE", "/tmp/platoon.token")
+	path := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7420",
+		"data_dir": "`+t.TempDir()+`",
+		"dispatcher": {"mode": "platoon"}
+	}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Platoon.Endpoint != "http://platoon.env:8000" || cfg.Platoon.TokenFile != "/tmp/platoon.token" {
+		t.Fatalf("env override not applied: %+v", cfg.Platoon)
+	}
+}

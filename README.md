@@ -5,7 +5,8 @@
 
 W-02 骨架 + W-10 节点注册与心跳 + W-11 任务模型与路由 + W-12 结果汇聚与重试 +
 W-13 会话迁移/续跑 + W-14 platoon 互通 + W-15 e2e/跨平台 + W-16 控制面安全与审计 +
-W-17 可观测性/健康检查 + W-18 自动逻辑迁移 + W-19 派发器 SSE 流式订阅已完成：
+W-17 可观测性/健康检查 + W-18 自动逻辑迁移 + W-19 派发器 SSE 流式订阅 +
+W-20 运行时配置接线已完成：
 包布局、领域类型与接口、
 SQLite 迁移、节点 Repository、Registry 状态机（pending/healthy/degraded/draining/offline/quarantined）、
 主动探测、静态发现、节点 API、任务 CRUD/幂等/取消/重试/事件流、纯路由选择器、
@@ -22,10 +23,11 @@ platoon 来源任务与精简轮询视图、协调者进程锁（Unix `flock` / 
 `session_not_found` 自动逻辑会话迁移、失败退避与连续失败转 `awaiting_human`，迁移历史 API
 （`GET /v1/tasks/{id}/migrations`），以及 dispatcher 的 agent-runtime SSE 流式订阅
 （进度事件节流、断线 `Last-Event-ID` 重连、静默重连、`X-SSE-Replay-Truncated` 时
-messages 补齐、定期 `GetTurn` 与无 SSE 时轮询兜底）。
+messages 补齐、定期 `GetTurn` 与无 SSE 时轮询兜底），以及 dispatcher/自动迁移
+运行时参数配置、platoon 出站执行器配置与调度器适配（`dispatcher.mode=platoon`）。
 
-仍需后续工作项补齐的部分包括：platoon 适配器的运行时配置接线，
-以及真机 Termux 回归。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准，
+仍需后续工作项补齐的部分包括：物理迁移（workspace/runtime session）、
+真机 Termux 回归。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准，
 平台说明见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
 ```bash
@@ -54,5 +56,6 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 [`docs/coordinator/15-e2e.md`](docs/coordinator/15-e2e.md)、
 [`docs/coordinator/16-security-audit.md`](docs/coordinator/16-security-audit.md)、
 [`docs/coordinator/17-observability.md`](docs/coordinator/17-observability.md)、
-[`docs/coordinator/18-auto-migration.md`](docs/coordinator/18-auto-migration.md) 与
-[`docs/coordinator/19-sse-streaming.md`](docs/coordinator/19-sse-streaming.md)。
+[`docs/coordinator/18-auto-migration.md`](docs/coordinator/18-auto-migration.md)、
+[`docs/coordinator/19-sse-streaming.md`](docs/coordinator/19-sse-streaming.md) 与
+[`docs/coordinator/20-runtime-config.md`](docs/coordinator/20-runtime-config.md)。

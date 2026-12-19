@@ -61,10 +61,50 @@ type Config struct {
 	DispatchWorkers    int `json:"dispatch_workers"`
 	DefaultMaxAttempts int `json:"default_max_attempts"`
 
-	Retry   RetryConfig   `json:"retry"`
-	Routing RoutingConfig `json:"routing"`
-	Nodes   []NodeConfig  `json:"nodes"`
-	Nexus   NexusConfig   `json:"nexus"`
+	Retry         RetryConfig         `json:"retry"`
+	Routing       RoutingConfig       `json:"routing"`
+	Nodes         []NodeConfig        `json:"nodes"`
+	Nexus         NexusConfig         `json:"nexus"`
+	Dispatcher    DispatcherConfig    `json:"dispatcher"`
+	AutoMigration AutoMigrationConfig `json:"auto_migration"`
+	Platoon       PlatoonConfig       `json:"platoon"`
+}
+
+// DispatcherConfig selects the execution dispatcher and tunes its runtime
+// reconciliation and SSE behavior. Mode is "agent-runtime" (default) or
+// "platoon" (submit tasks to a platoon endpoint instead of direct nodes).
+type DispatcherConfig struct {
+	Mode                 string   `json:"mode"`
+	PollInterval         Duration `json:"poll_interval"`
+	SSESilenceTimeout    Duration `json:"sse_silence_timeout"`
+	FallbackPollInterval Duration `json:"fallback_poll_interval"`
+	ProgressThrottle     Duration `json:"progress_throttle"`
+}
+
+// AutoMigrationConfig controls automatic logical session handoff retries.
+type AutoMigrationConfig struct {
+	Backoff     Duration `json:"backoff"`
+	MaxFailures int      `json:"max_failures"`
+}
+
+// PlatoonConfig configures the outbound platoon executor adapter (§12.8).
+// TokenFile points at a bearer token file; token values are read into memory
+// only and never written to the database, logs, or API responses.
+type PlatoonConfig struct {
+	Endpoint    string            `json:"endpoint"`
+	TokenFile   string            `json:"token_file"`
+	DefaultTo   string            `json:"default_to"`
+	HTTPTimeout Duration          `json:"http_timeout"`
+	Poll        PlatoonPollConfig `json:"poll"`
+}
+
+// PlatoonPollConfig controls GET /tasks/{id} backoff while fleet waits for
+// platoon's internal acceptance chain to reach a terminal state.
+type PlatoonPollConfig struct {
+	InitialDelay Duration `json:"initial_delay"`
+	MaxDelay     Duration `json:"max_delay"`
+	Multiplier   float64  `json:"multiplier"`
+	Jitter       float64  `json:"jitter"`
 }
 
 // RetryConfig controls full-jitter exponential backoff (§9.4).
@@ -135,6 +175,26 @@ func Default() Config {
 			Discovery: "static",
 			Suffix:    ".internal",
 		},
+		Dispatcher: DispatcherConfig{
+			Mode:                 "agent-runtime",
+			PollInterval:         Duration(50 * time.Millisecond),
+			SSESilenceTimeout:    Duration(90 * time.Second),
+			FallbackPollInterval: Duration(15 * time.Second),
+			ProgressThrottle:     Duration(time.Second),
+		},
+		AutoMigration: AutoMigrationConfig{
+			Backoff:     Duration(5 * time.Second),
+			MaxFailures: 3,
+		},
+		Platoon: PlatoonConfig{
+			HTTPTimeout: Duration(10 * time.Second),
+			Poll: PlatoonPollConfig{
+				InitialDelay: Duration(250 * time.Millisecond),
+				MaxDelay:     Duration(5 * time.Second),
+				Multiplier:   2,
+				Jitter:       0.2,
+			},
+		},
 	}
 }
 
@@ -169,6 +229,12 @@ func Load(path string) (Config, error) {
 		}
 		cfg.Nodes = nodes
 	}
+	if v := os.Getenv("AGENT_FLEET_PLATOON_ENDPOINT"); v != "" {
+		cfg.Platoon.Endpoint = v
+	}
+	if v := os.Getenv("AGENT_FLEET_PLATOON_TOKEN_FILE"); v != "" {
+		cfg.Platoon.TokenFile = v
+	}
 
 	if err := cfg.normalize(); err != nil {
 		return Config{}, err
@@ -202,6 +268,15 @@ func (c *Config) normalize() error {
 	if c.Nexus.Home, err = expandHome(c.Nexus.Home); err != nil {
 		return err
 	}
+	if c.Platoon.TokenFile, err = expandHome(c.Platoon.TokenFile); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.Dispatcher.Mode) == "" {
+		c.Dispatcher.Mode = "agent-runtime"
+	}
+	c.Dispatcher.Mode = strings.TrimSpace(c.Dispatcher.Mode)
+	c.Platoon.Endpoint = strings.TrimSpace(c.Platoon.Endpoint)
+	c.Platoon.DefaultTo = strings.TrimSpace(c.Platoon.DefaultTo)
 	for i := range c.Nodes {
 		if c.Nodes[i].TokenFile, err = expandHome(c.Nodes[i].TokenFile); err != nil {
 			return err
@@ -300,6 +375,50 @@ func (c Config) Validate() error {
 		add("nexus.discovery must not be empty")
 	} else if c.Nexus.Discovery != "static" && c.Nexus.Discovery != "nexus" {
 		add("nexus.discovery must be static or nexus")
+	}
+	if c.Dispatcher.Mode != "agent-runtime" && c.Dispatcher.Mode != "platoon" {
+		add("dispatcher.mode must be agent-runtime or platoon")
+	}
+	if c.Dispatcher.PollInterval.Std() <= 0 {
+		add("dispatcher.poll_interval must be > 0")
+	}
+	if c.Dispatcher.SSESilenceTimeout.Std() <= 0 {
+		add("dispatcher.sse_silence_timeout must be > 0")
+	}
+	if c.Dispatcher.FallbackPollInterval.Std() <= 0 {
+		add("dispatcher.fallback_poll_interval must be > 0")
+	}
+	if c.Dispatcher.ProgressThrottle.Std() <= 0 {
+		add("dispatcher.progress_throttle must be > 0")
+	}
+	if c.AutoMigration.Backoff.Std() <= 0 {
+		add("auto_migration.backoff must be > 0")
+	}
+	if c.AutoMigration.MaxFailures < 1 {
+		add("auto_migration.max_failures must be >= 1")
+	}
+	if c.Platoon.HTTPTimeout.Std() <= 0 {
+		add("platoon.http_timeout must be > 0")
+	}
+	if c.Platoon.Poll.InitialDelay.Std() <= 0 {
+		add("platoon.poll.initial_delay must be > 0")
+	}
+	if c.Platoon.Poll.MaxDelay.Std() < c.Platoon.Poll.InitialDelay.Std() {
+		add("platoon.poll.max_delay must be >= platoon.poll.initial_delay")
+	}
+	if c.Platoon.Poll.Multiplier < 1 {
+		add("platoon.poll.multiplier must be >= 1")
+	}
+	if c.Platoon.Poll.Jitter < 0 || c.Platoon.Poll.Jitter > 1 {
+		add("platoon.poll.jitter must be within [0,1]")
+	}
+	if c.Platoon.Endpoint != "" {
+		u, err := url.Parse(c.Platoon.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("platoon.endpoint %q must be an http(s) URL with a host", c.Platoon.Endpoint)
+		}
+	} else if c.Dispatcher.Mode == "platoon" {
+		add("dispatcher.mode=platoon requires platoon.endpoint")
 	}
 
 	seen := make(map[string]bool, len(c.Nodes))

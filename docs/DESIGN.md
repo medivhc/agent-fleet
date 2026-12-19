@@ -270,6 +270,29 @@ MVP 不引入 YAML 依赖；配置用 JSON，支持环境变量覆盖和 `~` 展
     "weight_preference": 0.10,
     "latency_cap_ms": 2000
   },
+  "dispatcher": {
+    "mode": "agent-runtime",
+    "poll_interval": "50ms",
+    "sse_silence_timeout": "90s",
+    "fallback_poll_interval": "15s",
+    "progress_throttle": "1s"
+  },
+  "auto_migration": {
+    "backoff": "5s",
+    "max_failures": 3
+  },
+  "platoon": {
+    "endpoint": "",
+    "token_file": "~/.agent-fleet/tokens/platoon.token",
+    "default_to": "agent-qa",
+    "http_timeout": "10s",
+    "poll": {
+      "initial_delay": "250ms",
+      "max_delay": "5s",
+      "multiplier": 2,
+      "jitter": 0.2
+    }
+  },
   "nodes": [
     {
       "id": "node-a",
@@ -309,7 +332,17 @@ MVP 不引入 YAML 依赖；配置用 JSON，支持环境变量覆盖和 `~` 展
   协调者是第二层背压，不能假设 runtime 会无限排队。
 - `capabilities` 是字符串 map；多值用逗号分隔（见 §6.3）。
 - 环境变量覆盖：`AGENT_FLEET_LISTEN`、`AGENT_FLEET_DATA_DIR`、`AGENT_FLEET_API_TOKEN_FILE`、
-  `AGENT_FLEET_NODES_FILE`（可选，替代内嵌 nodes）；敏感值只从文件读，不从环境打印。
+  `AGENT_FLEET_NODES_FILE`（可选，替代内嵌 nodes）、
+  `AGENT_FLEET_PLATOON_ENDPOINT`、`AGENT_FLEET_PLATOON_TOKEN_FILE`；
+  敏感值只从文件读，不从环境打印。
+- `dispatcher.mode` 默认 `agent-runtime`；设为 `platoon` 时必须配置 `platoon.endpoint`，
+  由 platoon 承担执行与验收链，fleet 只做路由/租约记录与状态映射（W-20）。
+  `dispatcher.*` 调 SSE 静默/兜底/节流与轮询间隔，`auto_migration.*` 调自动迁移退避与
+  连续失败上限（默认 5s/3 次）。
+- `platoon.token_file` 仅保存 bearer token 文件路径，`~` 可展开；token 只读入内存，
+  不写 DB/日志/API。`platoon.poll.*` 控制出站轮询退避（默认 250ms→5s、倍率 2、jitter 0.2）。
+- 实现说明：W-20 已接线上述配置与 `platoon.Dispatcher`，见
+  [`docs/coordinator/20-runtime-config.md`](coordinator/20-runtime-config.md)。
 
 ### 3.2 数据目录
 
