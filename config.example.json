@@ -57,7 +57,8 @@
       },
       "max_concurrent": 4,
       "weight": 1.0
-    }
+    },
+    "upstreams": []
   },
   "nodes": [
     {

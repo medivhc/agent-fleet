@@ -337,18 +337,27 @@ MVP 不引入 YAML 依赖；配置用 JSON，支持环境变量覆盖和 `~` 展
   敏感值只从文件读，不从环境打印。
 - `dispatcher.mode` 默认 `agent-runtime`；设为 `platoon` 时必须配置 `platoon.endpoint`，
   由 platoon 承担执行与验收链，fleet 只做路由/租约记录与状态映射（W-20）。
-  设为 `hybrid` 时同时启用 agent-runtime 节点与 `platoon.node` 虚拟节点，任务按能力
-  路由到对应执行器（W-21）。`dispatcher.*` 调 SSE 静默/兜底/节流与轮询间隔，
+  设为 `hybrid` 时同时启用 agent-runtime 节点与 `platoon.node` 虚拟节点（W-21），
+  并可用 `platoon.upstreams[]` 配置多个 platoon 上游/虚拟节点（W-22）；任务按能力
+  路由到对应执行器。`dispatcher.*` 调 SSE 静默/兜底/节流与轮询间隔，
   `auto_migration.*` 调自动迁移退避与连续失败上限（默认 5s/3 次）。
 - `platoon.token_file` 仅保存 bearer token 文件路径，`~` 可展开；token 只读入内存，
   不写 DB/日志/API。`platoon.poll.*` 控制出站轮询退避（默认 250ms→5s、倍率 2、jitter 0.2）。
 - `platoon.node` 配置 hybrid 模式下的虚拟节点（`id` 默认 `platoon`、
   `capabilities`/`labels` 默认 `executor=platoon`、`max_concurrent` 默认 4、`weight`
   默认 1）；该节点以 `platoon://virtual` 注册为 healthy 且不被探针探测。
+- `platoon.upstreams[]`（仅 `dispatcher.mode=hybrid`）为每个上游配置独立
+  `endpoint`/`token_file`/`default_to`/`http_timeout`/`poll` 与 `node`；缺失传输
+  字段继承顶层 `platoon` 值，每个 upstream 注册独立虚拟节点并映射独立
+  `platoon.Dispatcher`；node id 必须唯一且不与静态 `nodes[]` 冲突，全部 upstream
+  都提供 endpoint 时顶层 `platoon.endpoint` 可为空；未配置 upstreams 时保持
+  W-21 单虚拟节点行为。
 - 实现说明：W-20 已接线上述配置与 `platoon.Dispatcher`，见
   [`docs/coordinator/20-runtime-config.md`](coordinator/20-runtime-config.md)；
   W-21 混合执行器与虚拟节点见
-  [`docs/coordinator/21-hybrid-platoon-routing.md`](coordinator/21-hybrid-platoon-routing.md)。
+  [`docs/coordinator/21-hybrid-platoon-routing.md`](coordinator/21-hybrid-platoon-routing.md)；
+  W-22 多上游路由见
+  [`docs/coordinator/22-multi-platoon-upstreams.md`](coordinator/22-multi-platoon-upstreams.md)。
 
 ### 3.2 数据目录
 
@@ -2023,6 +2032,9 @@ fleet_migration_total{mode="logical",result="..."}
   （`platoon://virtual`，注册即 healthy，探针跳过），与 agent-runtime 节点一起参与
   能力/容量/权重路由；`scheduler.NodeDispatcher` 按节点/attempt 的 `node_id` 在
   `HTTPDispatcher` 与 `platoon.Dispatcher` 间选择，覆盖派发、重启对账与取消。
+  **多上游（W-22）**：`platoon.upstreams[]` 为每个上游生成独立虚拟节点及独立
+  `platoon.Dispatcher`（独立 endpoint/token/default_to/timeout/poll），支持按能力池
+  在多个 platoon 上游间路由，重启对账/取消仍按 `node_id` 落到对应上游。
 - 不把 fleet 的内部 attempt/节点细节暴露给 platoon；只映射 task state/result/error。
 
 ---
