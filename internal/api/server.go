@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/migration"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/scheduler"
@@ -23,6 +24,7 @@ type Deps struct {
 	Scheduler scheduler.Service
 	Registry  registry.Registry
 	Results   *results.Service
+	Migrator  migration.Migrator
 	Clock     domain.Clock
 	IDs       domain.IDGenerator
 	Version   string
@@ -58,9 +60,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /v1/tasks/{id}/retry", s.handleRetryTask)
 	s.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attempt_id}/result", s.handleAttemptResult)
+	s.mux.HandleFunc("POST /v1/tasks/{id}/handoff", s.handleHandoff)
 
 	// >>> W-12 TODO: dispatch/reconcile is internal; HTTP exposes result reports.
-	// >>> W-13 TODO: handoff
 	s.mux.HandleFunc("/v1/", s.handleNotImplemented)
 }
 

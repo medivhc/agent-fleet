@@ -85,17 +85,9 @@ func (d *DB) Close() error {
 	return first
 }
 
-// >>> W-12/W-13 TODO: claim and migration transactions. Node, task and
-// attempt repositories live in nodes.go, tasks.go, task_ops.go, attempts.go.
+// >>> W-12/W-13 TODO: claim transactions. Node, task, attempt and migration
+// repositories live in nodes.go, tasks.go, task_ops.go, attempts.go, migrations.go.
 
 func (d *DB) ClaimRunnable(context.Context, time.Time, int, string, time.Duration) ([]domain.Claim, error) {
 	return nil, fmt.Errorf("store.ClaimRunnable: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) CreateMigration(context.Context, domain.Migration) error {
-	return fmt.Errorf("store.CreateMigration: %w", domain.ErrNotImplemented)
-}
-
-func (d *DB) UpdateMigration(context.Context, domain.Migration) error {
-	return fmt.Errorf("store.UpdateMigration: %w", domain.ErrNotImplemented)
 }

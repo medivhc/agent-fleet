@@ -45,4 +45,8 @@ type Store interface {
 	GetIdempotency(ctx context.Context, scope, key string) (domain.IdempotencyRecord, error)
 	CreateMigration(ctx context.Context, m domain.Migration) error
 	UpdateMigration(ctx context.Context, m domain.Migration) error
+	GetMigration(ctx context.Context, id domain.MigrationID) (domain.Migration, error)
+	ListMigrations(ctx context.Context, taskID domain.TaskID) ([]domain.Migration, error)
+	CommitMigration(ctx context.Context, c MigrationCommit) (domain.Task, error)
+	FindCompletedMigration(ctx context.Context, taskID domain.TaskID, oldAttemptID domain.AttemptID) (domain.Migration, bool, error)
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/discovery"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
+	"github.com/medivhc/agent-fleet/internal/migration"
 	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/results"
@@ -182,12 +183,18 @@ func runCoord(args []string) error {
 		}
 	}()
 
+	migrator := migration.New(db, rtFactory, migration.Options{
+		Clock: clock.System{},
+		IDs:   id.New(),
+	})
+
 	// >>> W-12 TODO: acquire <data_dir>/coordinator.lock, take the coordinator
 	// lease, and start the scheduler/dispatcher/reconciler claim loop.
 	handler := api.New(api.Deps{
 		Store:    db,
 		Registry: reg,
 		Results:  resSvc,
+		Migrator: migrator,
 		Clock:    clock.System{},
 		IDs:      id.New(),
 		Version:  version,
