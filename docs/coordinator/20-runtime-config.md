@@ -118,6 +118,7 @@ default_to、是否配置 token，并检查 `token_file` 存在性（不输出 t
 
 - 物理迁移（workspace/runtime session export/import）仍为 V2；
 - 真机 Termux 回归仍需 Android 设备或 self-hosted runner；
-- platoon 模式下的路由目标目前仍复用配置的 fleet 节点（作为逻辑路由/租约目标），
-  尚未引入虚拟 platoon 节点或按任务动态选择 agent-runtime/platoon 双执行器；
+- platoon 模式下的路由目标目前仍复用配置的 fleet 节点（作为逻辑路由/租约目标）；
+  按任务动态选择 agent-runtime/platoon 双执行器的 `hybrid` 模式与虚拟 platoon 节点
+  已由 W-21 补齐，见 [`21-hybrid-platoon-routing.md`](21-hybrid-platoon-routing.md)；
 - Prometheus histogram 目前仍为观测值聚合（见 W-17 说明）。

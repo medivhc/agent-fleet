@@ -111,7 +111,14 @@ func TestRuntimeWiringConfigLoadsOverrides(t *testing.T) {
 			"token_file": "~/platoon.token",
 			"default_to": "agent-qa",
 			"http_timeout": "4s",
-			"poll": {"initial_delay": "10ms", "max_delay": "100ms", "multiplier": 3, "jitter": 0.5}
+			"poll": {"initial_delay": "10ms", "max_delay": "100ms", "multiplier": 3, "jitter": 0.5},
+			"node": {
+				"id": "platoon-v",
+				"capabilities": {"executor": "platoon", "tier": "acceptance"},
+				"labels": {"zone": "lan"},
+				"max_concurrent": 6,
+				"weight": 2.5
+			}
 		}
 	}`)
 	cfg, err := Load(path)
@@ -138,6 +145,38 @@ func TestRuntimeWiringConfigLoadsOverrides(t *testing.T) {
 	if filepath.Base(cfg.Platoon.TokenFile) != "platoon.token" || !filepath.IsAbs(cfg.Platoon.TokenFile) {
 		t.Fatalf("platoon token_file not expanded: %q", cfg.Platoon.TokenFile)
 	}
+	if cfg.Platoon.Node.ID != "platoon-v" || cfg.Platoon.Node.MaxConcurrent != 6 ||
+		cfg.Platoon.Node.Weight != 2.5 || cfg.Platoon.Node.Capabilities["tier"] != "acceptance" ||
+		cfg.Platoon.Node.Labels["zone"] != "lan" {
+		t.Fatalf("platoon.node config = %+v", cfg.Platoon.Node)
+	}
+}
+
+func TestHybridModeAndPlatoonNodeDefaults(t *testing.T) {
+	def := Default()
+	if def.Platoon.Node.ID != "platoon" || def.Platoon.Node.MaxConcurrent != 4 ||
+		def.Platoon.Node.Weight != 1 || def.Platoon.Node.Capabilities["executor"] != "platoon" {
+		t.Fatalf("default platoon.node = %+v", def.Platoon.Node)
+	}
+	path := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7421",
+		"data_dir": "`+t.TempDir()+`",
+		"dispatcher": {"mode": "hybrid"},
+		"platoon": {"endpoint": "http://platoon.internal:7430"},
+		"nodes": [
+			{"id": "node-a", "endpoint": "http://node-a.internal:7419", "max_concurrent": 2, "weight": 1,
+			 "capabilities": {"executor": "agent-runtime"}}
+		]
+	}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Dispatcher.Mode != "hybrid" || cfg.Platoon.Node.ID != "platoon" ||
+		cfg.Platoon.Node.Capabilities["executor"] != "platoon" {
+		t.Fatalf("hybrid config = mode %s node %+v", cfg.Dispatcher.Mode, cfg.Platoon.Node)
+	}
 }
 
 func TestRuntimeWiringConfigValidation(t *testing.T) {
@@ -148,8 +187,14 @@ func TestRuntimeWiringConfigValidation(t *testing.T) {
 		"negative poll":               `{` + base + `,"dispatcher":{"poll_interval":"-1s"}}`,
 		"bad auto migration":          `{` + base + `,"auto_migration":{"backoff":"0s","max_failures":0}}`,
 		"platoon mode needs endpoint": `{` + base + `,"dispatcher":{"mode":"platoon"}}`,
+		"hybrid mode needs endpoint":  `{` + base + `,"dispatcher":{"mode":"hybrid"}}`,
 		"bad platoon endpoint":        `{` + base + `,"platoon":{"endpoint":"ftp://platoon"}}`,
 		"bad platoon poll":            `{` + base + `,"platoon":{"poll":{"initial_delay":"10s","max_delay":"1s","multiplier":0.5,"jitter":2}}}`,
+		"empty platoon node id":       `{` + base + `,"platoon":{"node":{"id":""}}}`,
+		"bad platoon node capacity":   `{` + base + `,"platoon":{"node":{"max_concurrent":0}}}`,
+		"bad platoon node weight":     `{` + base + `,"platoon":{"node":{"weight":0}}}`,
+		"platoon node id conflict": `{` + base + `,"platoon":{"node":{"id":"node-a"}},` +
+			`"nodes":[{"id":"node-a","endpoint":"http://node-a.internal:7419","max_concurrent":2,"weight":1}]}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {

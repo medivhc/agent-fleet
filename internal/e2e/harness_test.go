@@ -60,6 +60,8 @@ type envOptions struct {
 	fallbackPoll           time.Duration
 	progressThrottle       time.Duration
 	waitTimeout            time.Duration
+	extraNodes             []registry.NodeSpec
+	wrapDispatcher         func(*store.DB, *results.Service, *scheduler.HTTPDispatcher) scheduler.Dispatcher
 }
 
 type env struct {
@@ -146,6 +148,20 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 			t.Fatalf("heartbeat %s: %v", nid, err)
 		}
 	}
+	for _, spec := range opts.extraNodes {
+		if _, err := reg.Register(ctx, spec); err != nil {
+			_ = db.Close()
+			t.Fatalf("register extra node %s: %v", spec.ID, err)
+		}
+		if !domain.IsVirtualNodeEndpoint(spec.Endpoint) {
+			if err := reg.Heartbeat(ctx, domain.Heartbeat{
+				NodeID: domain.NodeID(spec.ID), Status: domain.NodeHealthy, At: time.Now().UTC(),
+			}); err != nil {
+				_ = db.Close()
+				t.Fatalf("heartbeat extra node %s: %v", spec.ID, err)
+			}
+		}
+	}
 
 	resSvc := results.New(results.Deps{
 		Store:       db,
@@ -160,10 +176,14 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 		SSESilenceTimeout: opts.sseSilence, FallbackPollInterval: opts.fallbackPoll,
 		ProgressThrottle: opts.progressThrottle,
 	})
+	var activeDispatcher scheduler.Dispatcher = disp
+	if opts.wrapDispatcher != nil {
+		activeDispatcher = opts.wrapDispatcher(db, resSvc, disp)
+	}
 	migrator := migration.New(db, factory, migration.Options{Clock: clock.System{}, IDs: id.New()})
 	sched := scheduler.New(scheduler.Deps{
 		Store: db, Registry: reg, Router: routing.New(routing.Options{}),
-		Dispatcher: disp, Results: resSvc, Runtime: factory, Migrator: migrator, Audit: auditRec,
+		Dispatcher: activeDispatcher, Results: resSvc, Runtime: factory, Migrator: migrator, Audit: auditRec,
 		Clock: clock.System{}, IDs: id.New(),
 		Options: scheduler.Options{
 			MaxRunningTasks:        16,

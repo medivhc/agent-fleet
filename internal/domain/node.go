@@ -2,6 +2,16 @@ package domain
 
 import "time"
 
+// PlatoonVirtualEndpoint marks a coordinator-side virtual node that routes work
+// to the platoon executor instead of being probed as an agent-runtime node.
+const PlatoonVirtualEndpoint = "platoon://virtual"
+
+// IsVirtualNodeEndpoint reports whether endpoint belongs to a virtual executor
+// node (currently the platoon node) rather than a probed agent-runtime node.
+func IsVirtualNodeEndpoint(endpoint string) bool {
+	return endpoint == PlatoonVirtualEndpoint
+}
+
 // NodeStatus is the lifecycle state of a registered agent-runtime node.
 type NodeStatus string
 

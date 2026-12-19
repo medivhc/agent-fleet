@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/medivhc/agent-fleet/internal/config"
+	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/runtime/platoon"
 	"github.com/medivhc/agent-fleet/internal/scheduler"
@@ -44,8 +45,60 @@ func TestBuildDispatcherWiresConfiguredMode(t *testing.T) {
 		t.Fatalf("platoon dispatcher type = %T", d)
 	}
 
+	cfg.Dispatcher.Mode = "hybrid"
+	cfg.Platoon.Endpoint = "http://platoon.internal:7430"
+	d, err = buildDispatcher(cfg, db, res, nil, log)
+	if err != nil {
+		t.Fatalf("hybrid dispatcher: %v", err)
+	}
+	nd, ok := d.(*scheduler.NodeDispatcher)
+	if !ok {
+		t.Fatalf("hybrid dispatcher type = %T", d)
+	}
+	if got := nd.NodeIDs(); len(got) != 1 || got[0] != "platoon" {
+		t.Fatalf("hybrid override nodes = %v, want [platoon]", got)
+	}
+
 	cfg.Platoon.Endpoint = "ftp://bad"
 	if _, err := buildDispatcher(cfg, db, res, nil, log); err == nil {
 		t.Fatal("expected invalid platoon endpoint to fail")
+	}
+}
+
+func TestNodeSpecsIncludeHybridPlatoonNode(t *testing.T) {
+	cfg := config.Default()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Nodes = []config.NodeConfig{{
+		ID: "node-a", Endpoint: "http://node-a.internal:7419", MaxConcurrent: 2, Weight: 1,
+		Capabilities: map[string]string{"executor": "agent-runtime"},
+	}}
+	cfg.Dispatcher.Mode = "agent-runtime"
+	if got := nodeSpecs(cfg); len(got) != 1 {
+		t.Fatalf("agent-runtime node specs = %d, want 1", len(got))
+	}
+
+	cfg.Dispatcher.Mode = "hybrid"
+	cfg.Platoon.Endpoint = "http://platoon.internal:7430"
+	cfg.Platoon.Node.ID = "platoon-v"
+	cfg.Platoon.Node.Capabilities = map[string]string{"executor": "platoon"}
+	specs := nodeSpecs(cfg)
+	if len(specs) != 2 {
+		t.Fatalf("hybrid node specs = %+v, want 2", specs)
+	}
+	var virtual *int
+	for i := range specs {
+		if specs[i].ID == "platoon-v" {
+			virtual = &i
+		}
+	}
+	if virtual == nil {
+		t.Fatalf("hybrid specs missing virtual node: %+v", specs)
+	}
+	v := specs[*virtual]
+	if v.Endpoint != domain.PlatoonVirtualEndpoint || v.MaxConcurrent != 4 || v.Weight != 1 ||
+		v.Capabilities["executor"] != "platoon" {
+		t.Fatalf("virtual node spec = %+v", v)
 	}
 }

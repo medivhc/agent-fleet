@@ -657,6 +657,11 @@ func (s *scheduler) autoMigrateTask(ctx context.Context, t domain.Task, nodes []
 	if !hasFrom {
 		fromNode = domain.Node{ID: fromID, Status: domain.NodeOffline}
 	}
+	// The virtual platoon node has no agent-runtime session to extract or hand
+	// off; retries re-submit to platoon through normal dispatch instead.
+	if hasFrom && domain.IsVirtualNodeEndpoint(fromNode.Endpoint) {
+		return
+	}
 	// Active attempts are only migrated when their node is offline or
 	// quarantined. A lost attempt (node loss, session_not_found, incomplete
 	// dispatch) cannot continue its old session even if the source node is
@@ -718,7 +723,7 @@ func (s *scheduler) autoMigrateTask(ctx context.Context, t domain.Task, nodes []
 
 	candidates := make([]domain.Node, 0, len(nodes))
 	for _, n := range nodes {
-		if n.ID == fromID || n.Status != domain.NodeHealthy {
+		if n.ID == fromID || n.Status != domain.NodeHealthy || domain.IsVirtualNodeEndpoint(n.Endpoint) {
 			continue
 		}
 		candidates = append(candidates, n)

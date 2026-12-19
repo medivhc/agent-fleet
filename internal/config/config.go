@@ -96,6 +96,18 @@ type PlatoonConfig struct {
 	DefaultTo   string            `json:"default_to"`
 	HTTPTimeout Duration          `json:"http_timeout"`
 	Poll        PlatoonPollConfig `json:"poll"`
+	Node        PlatoonNodeConfig `json:"node"`
+}
+
+// PlatoonNodeConfig describes the virtual fleet node registered in hybrid mode.
+// Tasks route to it by matching its capabilities/labels like any other node, but
+// its attempts dispatch through the platoon executor rather than agent-runtime.
+type PlatoonNodeConfig struct {
+	ID            string            `json:"id"`
+	Capabilities  map[string]string `json:"capabilities"`
+	Labels        map[string]string `json:"labels"`
+	MaxConcurrent int               `json:"max_concurrent"`
+	Weight        float64           `json:"weight"`
 }
 
 // PlatoonPollConfig controls GET /tasks/{id} backoff while fleet waits for
@@ -194,6 +206,13 @@ func Default() Config {
 				Multiplier:   2,
 				Jitter:       0.2,
 			},
+			Node: PlatoonNodeConfig{
+				ID:            "platoon",
+				Capabilities:  map[string]string{"executor": "platoon"},
+				Labels:        map[string]string{"executor": "platoon"},
+				MaxConcurrent: 4,
+				Weight:        1,
+			},
 		},
 	}
 }
@@ -277,6 +296,7 @@ func (c *Config) normalize() error {
 	c.Dispatcher.Mode = strings.TrimSpace(c.Dispatcher.Mode)
 	c.Platoon.Endpoint = strings.TrimSpace(c.Platoon.Endpoint)
 	c.Platoon.DefaultTo = strings.TrimSpace(c.Platoon.DefaultTo)
+	c.Platoon.Node.ID = strings.TrimSpace(c.Platoon.Node.ID)
 	for i := range c.Nodes {
 		if c.Nodes[i].TokenFile, err = expandHome(c.Nodes[i].TokenFile); err != nil {
 			return err
@@ -376,8 +396,8 @@ func (c Config) Validate() error {
 	} else if c.Nexus.Discovery != "static" && c.Nexus.Discovery != "nexus" {
 		add("nexus.discovery must be static or nexus")
 	}
-	if c.Dispatcher.Mode != "agent-runtime" && c.Dispatcher.Mode != "platoon" {
-		add("dispatcher.mode must be agent-runtime or platoon")
+	if c.Dispatcher.Mode != "agent-runtime" && c.Dispatcher.Mode != "platoon" && c.Dispatcher.Mode != "hybrid" {
+		add("dispatcher.mode must be agent-runtime, platoon or hybrid")
 	}
 	if c.Dispatcher.PollInterval.Std() <= 0 {
 		add("dispatcher.poll_interval must be > 0")
@@ -417,8 +437,17 @@ func (c Config) Validate() error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			add("platoon.endpoint %q must be an http(s) URL with a host", c.Platoon.Endpoint)
 		}
-	} else if c.Dispatcher.Mode == "platoon" {
-		add("dispatcher.mode=platoon requires platoon.endpoint")
+	} else if c.Dispatcher.Mode == "platoon" || c.Dispatcher.Mode == "hybrid" {
+		add("dispatcher.mode=%s requires platoon.endpoint", c.Dispatcher.Mode)
+	}
+	if strings.TrimSpace(c.Platoon.Node.ID) == "" {
+		add("platoon.node.id must not be empty")
+	}
+	if c.Platoon.Node.MaxConcurrent <= 0 {
+		add("platoon.node.max_concurrent must be > 0")
+	}
+	if c.Platoon.Node.Weight <= 0 {
+		add("platoon.node.weight must be > 0")
 	}
 
 	seen := make(map[string]bool, len(c.Nodes))
@@ -430,6 +459,9 @@ func (c Config) Validate() error {
 			add("%s.id %q is duplicated", where, n.ID)
 		}
 		seen[n.ID] = true
+		if c.Platoon.Node.ID != "" && n.ID == c.Platoon.Node.ID {
+			add("%s.id %q conflicts with platoon.node.id", where, n.ID)
+		}
 		if n.MaxConcurrent <= 0 {
 			add("%s.max_concurrent must be > 0", where)
 		}
