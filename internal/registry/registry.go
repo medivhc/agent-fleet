@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/medivhc/agent-fleet/internal/audit"
@@ -33,6 +34,14 @@ type Registry interface {
 	Mark(ctx context.Context, id domain.NodeID, st domain.NodeStatus, reason string) error
 }
 
+// DispatchRecorder feeds dispatch outcomes back into the node circuit breaker
+// (§7.7). It is optional on Registry so lightweight UI/test registries need not
+// implement it; the scheduler type-asserts the concrete registry.
+type DispatchRecorder interface {
+	RecordDispatchSuccess(ctx context.Context, id domain.NodeID) error
+	RecordDispatchFailure(ctx context.Context, id domain.NodeID, code, reason string) error
+}
+
 // Deps are the collaborators a registry implementation needs. Discovery is
 // used by the coordinator wiring to seed Register; the registry itself is
 // transport-free and only persists state transitions.
@@ -47,8 +56,11 @@ type Deps struct {
 	// NodeTTL is how long a node may go without a successful probe before it
 	// is marked offline (default 35s, §6.1).
 	NodeTTL time.Duration
+	// DegradeThreshold is the consecutive dispatch infrastructure failure count
+	// that marks a node degraded (default 3, §7.7).
+	DegradeThreshold int
 	// QuarantineThreshold is the consecutive failure count that isolates a
-	// node (default 5, §6.1).
+	// node (default 5, §6.1/§7.7).
 	QuarantineThreshold int
 	// QuarantineBaseBackoff and QuarantineMaxBackoff bound the exponential
 	// probe backoff for a quarantined node (30s..5m, §6.1).
@@ -60,6 +72,7 @@ type Deps struct {
 
 const (
 	defaultNodeTTL             = 35 * time.Second
+	defaultDegradeThreshold    = 3
 	defaultQuarantineThreshold = 5
 	defaultQuarantineBase      = 30 * time.Second
 	defaultQuarantineMax       = 5 * time.Minute
@@ -69,14 +82,22 @@ const (
 type service struct {
 	deps Deps
 
+	// mu serializes read-modify-write health updates from probes, operator
+	// actions and concurrent dispatch workers so failure streaks cannot be
+	// lost to a stale snapshot.
+	mu                  sync.Mutex
 	nodeTTL             time.Duration
+	degradeThreshold    int
 	quarantineThreshold int
 	quarantineBase      time.Duration
 	quarantineMax       time.Duration
 	latencyAlpha        float64
 }
 
-var _ Registry = (*service)(nil)
+var (
+	_ Registry         = (*service)(nil)
+	_ DispatchRecorder = (*service)(nil)
+)
 
 // New returns the W-10 registry implementation.
 func New(deps Deps) Registry {
@@ -86,6 +107,7 @@ func New(deps Deps) Registry {
 	s := &service{
 		deps:                deps,
 		nodeTTL:             deps.NodeTTL,
+		degradeThreshold:    deps.DegradeThreshold,
 		quarantineThreshold: deps.QuarantineThreshold,
 		quarantineBase:      deps.QuarantineBaseBackoff,
 		quarantineMax:       deps.QuarantineMaxBackoff,
@@ -93,6 +115,9 @@ func New(deps Deps) Registry {
 	}
 	if s.nodeTTL <= 0 {
 		s.nodeTTL = defaultNodeTTL
+	}
+	if s.degradeThreshold <= 0 {
+		s.degradeThreshold = defaultDegradeThreshold
 	}
 	if s.quarantineThreshold <= 0 {
 		s.quarantineThreshold = defaultQuarantineThreshold
@@ -167,6 +192,8 @@ func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
 	if h.NodeID == "" {
 		return fmt.Errorf("registry.Heartbeat: node id is required")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cur, err := s.deps.Store.GetNode(ctx, h.NodeID)
 	if err != nil {
 		return err
@@ -176,16 +203,9 @@ func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
 		now = s.deps.Clock.Now()
 	}
 
-	next := domain.NodeHealth{
-		Status:        cur.Status,
-		Version:       h.Version,
-		Platform:      h.Platform,
-		LatencyMS:     cur.LatencyMS,
-		FailureCount:  cur.FailureCount,
-		CooldownUntil: cur.CooldownUntil,
-		LastHeartbeat: cur.LastHeartbeat,
-		At:            now,
-	}
+	next := nodeHealthFrom(cur, now)
+	next.Version = h.Version
+	next.Platform = h.Platform
 
 	if h.Status == domain.NodeHealthy {
 		next.LatencyMS = s.ewma(cur.LatencyMS, h.LatencyMS)
@@ -201,7 +221,14 @@ func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
 			next.Status = domain.NodeQuarantined
 			next.CooldownUntil = nil
 		default:
-			next.Status = domain.NodeHealthy
+			// Preserve the dispatch circuit breaker: a reachable /healthz does
+			// not prove dispatch recovered, so degraded remains until a
+			// successful dispatch or operator resume resets the streak.
+			if next.DispatchFailures >= s.degradeThreshold {
+				next.Status = domain.NodeDegraded
+			} else {
+				next.Status = domain.NodeHealthy
+			}
 			next.CooldownUntil = nil
 		}
 		if err := s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next); err != nil {
@@ -255,24 +282,19 @@ func (s *service) Mark(ctx context.Context, id domain.NodeID, st domain.NodeStat
 	if id == "" {
 		return fmt.Errorf("registry.Mark: node id is required")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cur, err := s.deps.Store.GetNode(ctx, id)
 	if err != nil {
 		return err
 	}
 	now := s.deps.Clock.Now()
-	next := domain.NodeHealth{
-		Status:        st,
-		Version:       cur.Version,
-		Platform:      cur.Platform,
-		LatencyMS:     cur.LatencyMS,
-		FailureCount:  cur.FailureCount,
-		CooldownUntil: cur.CooldownUntil,
-		LastHeartbeat: cur.LastHeartbeat,
-		At:            now,
-	}
+	next := nodeHealthFrom(cur, now)
+	next.Status = st
 	switch st {
 	case domain.NodePending: // resume
 		next.FailureCount = 0
+		next.DispatchFailures = 0
 		next.CooldownUntil = nil
 	case domain.NodeDraining:
 		// no extra state
@@ -294,6 +316,107 @@ func (s *service) Mark(ctx context.Context, id domain.NodeID, st domain.NodeStat
 		action = "node.quarantine"
 	}
 	s.recordTransition("api", id, cur.Status, st, action, reason)
+	return nil
+}
+
+func nodeHealthFrom(n domain.Node, now time.Time) domain.NodeHealth {
+	return domain.NodeHealth{
+		Status:           n.Status,
+		Version:          n.Version,
+		Platform:         n.Platform,
+		LatencyMS:        n.LatencyMS,
+		FailureCount:     n.FailureCount,
+		DispatchFailures: n.DispatchFailures,
+		CooldownUntil:    n.CooldownUntil,
+		LastHeartbeat:    n.LastHeartbeat,
+		At:               now,
+	}
+}
+
+// RecordDispatchSuccess resets a node's consecutive dispatch failure streak
+// after an attempt succeeds. A degraded node returns to healthy; operator
+// states (draining/quarantined) remain sticky until resume (§7.7).
+func (s *service) RecordDispatchSuccess(ctx context.Context, id domain.NodeID) error {
+	if id == "" {
+		return fmt.Errorf("registry.RecordDispatchSuccess: node id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.deps.Store.GetNode(ctx, id)
+	if err != nil {
+		return err
+	}
+	now := s.deps.Clock.Now()
+	next := nodeHealthFrom(cur, now)
+	next.FailureCount = 0
+	next.DispatchFailures = 0
+	if cur.Status == domain.NodeDegraded {
+		next.Status = domain.NodeHealthy
+		next.CooldownUntil = nil
+	}
+	if err := s.deps.Store.UpdateNodeHealth(ctx, id, next); err != nil {
+		return err
+	}
+	if next.Status != cur.Status {
+		s.recordTransition("scheduler", id, cur.Status, next.Status,
+			"node."+string(next.Status), "dispatch_success")
+	}
+	return nil
+}
+
+// RecordDispatchFailure records one failed attempt outcome for the node
+// circuit breaker (§7.7). Only infrastructure/auth failures count; business
+// failures are ignored (§7.7). Reaching DegradeThreshold marks the node
+// degraded and reaching QuarantineThreshold (or an auth error) quarantines it.
+func (s *service) RecordDispatchFailure(ctx context.Context, id domain.NodeID, code, reason string) error {
+	if id == "" {
+		return fmt.Errorf("registry.RecordDispatchFailure: node id is required")
+	}
+	auth := domain.IsNodeAuthFailureCode(code)
+	if !auth && !domain.IsNodeDispatchFailureCode(code) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.deps.Store.GetNode(ctx, id)
+	if err != nil {
+		return err
+	}
+	now := s.deps.Clock.Now()
+	next := nodeHealthFrom(cur, now)
+	next.FailureCount = cur.FailureCount + 1
+	next.DispatchFailures = cur.DispatchFailures + 1
+	if auth {
+		next.Status = domain.NodeQuarantined
+		next.CooldownUntil = s.quarantineCooldown(now, maxInt(next.FailureCount, s.quarantineThreshold))
+	} else {
+		switch cur.Status {
+		case domain.NodeDraining:
+			// Keep the operator's drain state; failures still count above.
+		case domain.NodeQuarantined:
+			next.Status = domain.NodeQuarantined
+			next.CooldownUntil = s.quarantineCooldown(now, maxInt(next.FailureCount, s.quarantineThreshold))
+		default:
+			if next.DispatchFailures >= s.quarantineThreshold {
+				next.Status = domain.NodeQuarantined
+				next.CooldownUntil = s.quarantineCooldown(now, maxInt(next.FailureCount, s.quarantineThreshold))
+			} else if next.DispatchFailures >= s.degradeThreshold {
+				next.Status = domain.NodeDegraded
+				next.CooldownUntil = nil
+			}
+		}
+	}
+	if err := s.deps.Store.UpdateNodeHealth(ctx, id, next); err != nil {
+		return err
+	}
+	if next.Status != cur.Status {
+		auditReason := "dispatch failure: " + code
+		if reason != "" {
+			auditReason += ": " + reason
+		}
+		s.recordTransition("scheduler", id, cur.Status, next.Status,
+			"node."+string(next.Status), auditReason)
+	}
 	return nil
 }
 

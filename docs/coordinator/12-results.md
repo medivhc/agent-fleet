@@ -128,3 +128,13 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
   `degraded/quarantined` 需要 dispatch worker 接线。
 - **artifacts 校验**：仅存储声明引用，不做 sha256/大小验证（设计允许 MVP 为空）。
 - **审计**：人工 retry 已写 `task.retry` 事件；独立 audit 链仍待接入。
+
+## 8. W-26 补记：节点熔断联动
+
+- W-25 的任务级基础设施预算之外，W-26 已把派发基础设施失败接入节点熔断：
+  `nodes.dispatch_failures` 持久化连续失败计数，3 次 `degraded`、5 次或
+  `node_auth` `quarantined`，业务/provider 失败不计入；派发成功恢复降级节点，
+  人工 resume 清零。
+- 调度器 `runWorker`/`reconcileTick` 通过 `registry.DispatchRecorder` 上报终态，
+  审计写 `node.degraded`/`node.quarantined` 并同步 `fleet_node_healthy` 指标；
+  实现说明见 [`26-node-circuit-breaker.md`](26-node-circuit-breaker.md)。

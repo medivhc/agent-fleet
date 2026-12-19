@@ -15,8 +15,8 @@ import (
 // with scanNode and the nodes DDL in migrations/0001_init.sql.
 const nodeColumns = `id, endpoint, status, version, platform, capabilities_json,
 	labels_json, max_concurrent, weight, running, queued, load, latency_ms,
-	failure_count, cooldown_until, last_heartbeat, registered_at, updated_at,
-	token_ref`
+	failure_count, dispatch_failures, cooldown_until, last_heartbeat, registered_at,
+	updated_at, token_ref`
 
 // UpsertNode inserts a configured node or refreshes its static fields.
 //
@@ -38,7 +38,7 @@ func (d *DB) UpsertNode(ctx context.Context, n domain.Node) error {
 
 	_, err = d.write.ExecContext(ctx, `
 INSERT INTO nodes (`+nodeColumns+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     endpoint          = excluded.endpoint,
     capabilities_json = excluded.capabilities_json,
@@ -49,7 +49,7 @@ ON CONFLICT(id) DO UPDATE SET
     updated_at        = excluded.updated_at`,
 		string(n.ID), n.Endpoint, string(n.Status), n.Version, n.Platform, caps, labels,
 		n.MaxConcurrent, n.Weight, n.Running, n.Queued, n.Load, n.LatencyMS, n.FailureCount,
-		nullTime(n.CooldownUntil), millis(n.LastHeartbeat), millis(n.RegisteredAt),
+		n.DispatchFailures, nullTime(n.CooldownUntil), millis(n.LastHeartbeat), millis(n.RegisteredAt),
 		millis(n.UpdatedAt), n.TokenRef,
 	)
 	if err != nil {
@@ -142,16 +142,17 @@ GROUP BY node_id, state`,
 func (d *DB) UpdateNodeHealth(ctx context.Context, id domain.NodeID, h domain.NodeHealth) error {
 	res, err := d.write.ExecContext(ctx, `
 UPDATE nodes SET
-    status         = ?,
-    version        = ?,
-    platform       = ?,
-    latency_ms     = ?,
-    failure_count  = ?,
-    cooldown_until = ?,
-    last_heartbeat = ?,
-    updated_at     = ?
+    status            = ?,
+    version           = ?,
+    platform          = ?,
+    latency_ms        = ?,
+    failure_count     = ?,
+    dispatch_failures = ?,
+    cooldown_until    = ?,
+    last_heartbeat    = ?,
+    updated_at        = ?
 WHERE id = ?`,
-		string(h.Status), h.Version, h.Platform, h.LatencyMS, h.FailureCount,
+		string(h.Status), h.Version, h.Platform, h.LatencyMS, h.FailureCount, h.DispatchFailures,
 		nullTime(h.CooldownUntil), millis(h.LastHeartbeat), millis(h.At), string(id),
 	)
 	if err != nil {
@@ -185,7 +186,7 @@ func scanNode(s scanner) (domain.Node, error) {
 	if err := s.Scan(
 		&n.ID, &n.Endpoint, &n.Status, &n.Version, &n.Platform, &caps, &labels,
 		&n.MaxConcurrent, &n.Weight, &n.Running, &n.Queued, &n.Load, &n.LatencyMS,
-		&n.FailureCount, &cooldown, &lastBeat, &registered, &updated, &n.TokenRef,
+		&n.FailureCount, &n.DispatchFailures, &cooldown, &lastBeat, &registered, &updated, &n.TokenRef,
 	); err != nil {
 		return domain.Node{}, err
 	}

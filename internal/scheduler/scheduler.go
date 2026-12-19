@@ -499,6 +499,42 @@ func (s *scheduler) runWorker(ctx context.Context, cl domain.Claim, node domain.
 		s.deps.Logger.Warn("dispatch ended with error",
 			"task_id", cl.Task.ID, "attempt_id", cl.Attempt.ID, "err", err)
 	}
+	s.recordDispatchOutcome(ctx, cl.Attempt.NodeID, cl.Attempt.ID)
+}
+
+// recordDispatchOutcome feeds the terminal attempt outcome back to the node
+// circuit breaker (§7.7). Terminal state/error are read from the store because
+// dispatchers report through results.Service and may return the original
+// in-flight attempt value.
+func (s *scheduler) recordDispatchOutcome(ctx context.Context, nodeID domain.NodeID, attemptID domain.AttemptID) {
+	rec, ok := s.deps.Registry.(registry.DispatchRecorder)
+	if !ok || s.deps.Store == nil || nodeID == "" || attemptID == "" {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	a, err := s.deps.Store.GetAttempt(opCtx, attemptID)
+	if err != nil {
+		s.deps.Logger.Debug("dispatch outcome attempt lookup failed",
+			"attempt_id", attemptID, "err", err)
+		return
+	}
+	switch a.State {
+	case domain.AttemptSucceeded:
+		if err := rec.RecordDispatchSuccess(opCtx, nodeID); err != nil && opCtx.Err() == nil {
+			s.deps.Logger.Debug("record node dispatch success failed", "node_id", nodeID, "err", err)
+		}
+	case domain.AttemptFailed, domain.AttemptLost:
+		if a.Error == nil {
+			return
+		}
+		if err := rec.RecordDispatchFailure(opCtx, nodeID, a.Error.Code, a.Error.Message); err != nil && opCtx.Err() == nil {
+			s.deps.Logger.Debug("record node dispatch failure failed", "node_id", nodeID, "err", err)
+		}
+	}
 }
 
 // refreshNodeRunningMetric publishes the persisted active-attempt count for one
@@ -606,6 +642,7 @@ func (s *scheduler) reconcileTick(ctx context.Context) {
 				s.deps.Logger.Debug("reconcile attempt failed",
 					"task_id", t.ID, "attempt_id", active.ID, "err", rerr)
 			}
+			s.recordDispatchOutcome(ctx, active.NodeID, active.ID)
 		}
 	}
 	if s.deps.Results != nil {
