@@ -15,6 +15,7 @@ import (
 
 	"github.com/medivhc/agent-fleet/internal/aggregate"
 	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/store"
 )
 
@@ -34,6 +35,7 @@ type Deps struct {
 	Aggregator  aggregate.Aggregator
 	Clock       domain.Clock
 	Rand        domain.Rand
+	Metrics     obs.Metrics
 	BaseBackoff time.Duration
 	MaxBackoff  time.Duration
 	Jitter      float64
@@ -167,6 +169,16 @@ func (s *Service) ReportAttempt(ctx context.Context, taskID domain.TaskID, rep R
 	if updated.ParentID != nil {
 		if _, perr := s.evaluateParentWithRetry(ctx, *updated.ParentID); perr != nil && !errors.Is(perr, domain.ErrNotFound) {
 			return updated, perr
+		}
+	}
+	if s.deps.Metrics != nil {
+		switch updated.State {
+		case domain.TaskSucceeded:
+			s.deps.Metrics.Inc("fleet_tasks_total", map[string]string{"state": "succeeded"})
+		case domain.TaskFailed:
+			s.deps.Metrics.Inc("fleet_tasks_total", map[string]string{"state": "failed"})
+		case domain.TaskCancelled:
+			s.deps.Metrics.Inc("fleet_tasks_total", map[string]string{"state": "cancelled"})
 		}
 	}
 	return updated, nil

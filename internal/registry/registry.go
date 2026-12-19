@@ -13,6 +13,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/discovery"
 	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/runtime"
 	"github.com/medivhc/agent-fleet/internal/store"
 )
@@ -40,6 +41,7 @@ type Deps struct {
 	Discovery discovery.Discovery
 	Runtime   runtime.RuntimeFactory
 	Audit     audit.Recorder
+	Metrics   obs.Metrics
 	Clock     domain.Clock
 
 	// NodeTTL is how long a node may go without a successful probe before it
@@ -298,6 +300,14 @@ func (s *service) recordTransition(actor string, id domain.NodeID, from, to doma
 	_ = s.deps.Audit.Append(context.Background(), audit.Event{
 		TS: now, Actor: actor, Action: action, NodeID: &id, Detail: raw,
 	})
+	if s.deps.Metrics != nil {
+		val := 0.0
+		if to == domain.NodeHealthy || to == domain.NodeDegraded {
+			val = 1.0
+		}
+		s.deps.Metrics.Observe("fleet_node_healthy", val, map[string]string{"node": string(id)})
+		s.deps.Metrics.Observe("fleet_node_running", float64(0), map[string]string{"node": string(id)})
+	}
 }
 
 func (s *service) recordAudit(actor, action string, id domain.NodeID, detail map[string]any) {

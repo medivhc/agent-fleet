@@ -257,6 +257,12 @@ func (s *scheduler) queueTick(ctx context.Context) {
 	if ctx.Err() != nil || s.deps.Store == nil || s.deps.Dispatcher == nil {
 		return
 	}
+	if s.deps.Metrics != nil {
+		if tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: domain.TaskQueued, Limit: 200}); err == nil {
+			s.deps.Metrics.Observe("fleet_queue_depth", float64(len(tasks)), nil)
+		}
+		s.deps.Metrics.Observe("fleet_tasks_inflight", float64(len(s.activeSnapshot())), nil)
+	}
 	if s.deps.Results != nil {
 		if n, err := s.deps.Results.PromoteDueRetries(ctx, 100); err != nil {
 			if ctx.Err() == nil {
@@ -264,6 +270,9 @@ func (s *scheduler) queueTick(ctx context.Context) {
 			}
 		} else if n > 0 {
 			s.deps.Logger.Debug("promoted retry tasks", "count", n)
+			if s.deps.Metrics != nil {
+				s.deps.Metrics.Inc("fleet_retry_promoted_total", map[string]string{})
+			}
 		}
 	}
 
@@ -289,7 +298,20 @@ func (s *scheduler) queueTick(ctx context.Context) {
 			<-s.sem
 			return
 		}
+		if s.deps.Metrics != nil {
+			s.deps.Metrics.Inc("fleet_dispatch_total", map[string]string{})
+		}
 	}
+}
+
+func (s *scheduler) activeSnapshot() []domain.AttemptID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]domain.AttemptID, 0, len(s.active))
+	for id := range s.active {
+		out = append(out, id)
+	}
+	return out
 }
 
 func (s *scheduler) nodeSnapshot(ctx context.Context) ([]domain.Node, error) {
@@ -551,6 +573,9 @@ func (s *scheduler) Cancel(ctx context.Context, taskID domain.TaskID) (int, erro
 func (s *scheduler) Retry(ctx context.Context, taskID domain.TaskID) error {
 	if _, err := s.deps.Store.RetryTask(ctx, taskID, "api"); err != nil {
 		return err
+	}
+	if s.deps.Metrics != nil {
+		s.deps.Metrics.Inc("fleet_retry_total", map[string]string{"reason": "manual"})
 	}
 	s.signalWake()
 	return nil

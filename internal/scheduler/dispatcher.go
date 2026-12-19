@@ -14,6 +14,7 @@ import (
 
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/runtime"
 	"github.com/medivhc/agent-fleet/internal/store"
@@ -35,6 +36,7 @@ type DispatcherDeps struct {
 	IDs          domain.IDGenerator
 	PollInterval time.Duration
 	Logger       *slog.Logger
+	Metrics      obs.Metrics
 }
 
 // HTTPDispatcher drives one attempt through the agent-runtime HTTP/SSE
@@ -49,6 +51,7 @@ type HTTPDispatcher struct {
 	ids          domain.IDGenerator
 	pollInterval time.Duration
 	logger       *slog.Logger
+	metrics      obs.Metrics
 }
 
 var _ Dispatcher = (*HTTPDispatcher)(nil)
@@ -73,6 +76,7 @@ func NewHTTPDispatcher(deps DispatcherDeps) *HTTPDispatcher {
 		ids:          deps.IDs,
 		pollInterval: deps.PollInterval,
 		logger:       deps.Logger,
+		metrics:      deps.Metrics,
 	}
 }
 
@@ -80,6 +84,10 @@ func NewHTTPDispatcher(deps DispatcherDeps) *HTTPDispatcher {
 // the context is cancelled. Every outcome except context cancellation is
 // reported through results.Service, which owns retry scheduling.
 func (d *HTTPDispatcher) Dispatch(ctx context.Context, t domain.Task, n domain.Node, a domain.Attempt) (domain.Attempt, error) {
+	start := time.Now()
+	if d.metrics != nil {
+		defer d.metrics.Since("fleet_dispatch_latency_seconds", start, map[string]string{"node": string(n.ID)})
+	}
 	if d.store == nil || d.results == nil || d.runtime == nil {
 		return a, fmt.Errorf("scheduler.Dispatch: dispatcher is not configured")
 	}

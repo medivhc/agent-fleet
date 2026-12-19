@@ -38,6 +38,7 @@ type Metrics interface {
 	Inc(name string, labels map[string]string)
 	Observe(name string, value float64, labels map[string]string)
 	Since(name string, start time.Time, labels map[string]string)
+	Render(w io.Writer)
 }
 
 type noopMetrics struct{}
@@ -48,6 +49,7 @@ func NewNoopMetrics() Metrics { return noopMetrics{} }
 func (noopMetrics) Inc(string, map[string]string)              {}
 func (noopMetrics) Observe(string, float64, map[string]string) {}
 func (noopMetrics) Since(string, time.Time, map[string]string) {}
+func (noopMetrics) Render(io.Writer)                           {}
 
 // Span is the tracing seam used around dispatch/reconciliation. The default
 // implementation is a no-op; tracekit can be wired in W-12/W-15.
