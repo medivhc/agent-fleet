@@ -9,10 +9,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/runtime"
 )
+
+// fakeIDSeq keeps runtime object ids unique across every fake runtime in a
+// test process, matching a cluster where each session/turn id identifies one
+// object globally (task_attempts enforces this with a UNIQUE constraint).
+var fakeIDSeq atomic.Int64
 
 // FakeRuntime is an in-memory httptest agent-runtime used by registry, results,
 // migration and API tests. It models health/version plus the session, turn,
@@ -22,7 +29,6 @@ type FakeRuntime struct {
 	Version runtime.RuntimeVersion
 
 	mu           sync.Mutex
-	seq          int
 	sessions     map[string]*fakeSession
 	idempotency  map[string]runtime.Turn // sessionID + "|" + Idempotency-Key
 	turnStatus   string
@@ -31,6 +37,7 @@ type FakeRuntime struct {
 	submitted    []SubmittedTurn
 	cancelCalls  int
 	createInputs []runtime.CreateSessionRequest
+	usage        domain.Usage
 }
 
 type fakeSession struct {
@@ -66,8 +73,12 @@ func NewFakeRuntime(t *testing.T) *FakeRuntime {
 	mux.HandleFunc("POST /v1/sessions", f.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", f.handleGetSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", f.handleSubmitTurn)
+	mux.HandleFunc("GET /v1/sessions/{id}/turns", f.handleListTurns)
+	mux.HandleFunc("GET /v1/sessions/{id}/turns/{turn_id}", f.handleGetTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/messages", f.handleListMessages)
 	mux.HandleFunc("POST /v1/sessions/{id}/cancel", f.handleCancel)
+	mux.HandleFunc("POST /v1/sessions/{id}/complete", f.handleComplete)
+	mux.HandleFunc("GET /v1/sessions/{id}/usage", f.handleUsage)
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, map[string]any{
 			"error": map[string]any{
@@ -105,6 +116,57 @@ func (f *FakeRuntime) SetTurnStatus(status string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.turnStatus = status
+}
+
+// SetUsage sets the usage reported for sessions created from now on. Tests use
+// it to assert the usage recorded on a task/attempt matches the runtime.
+func (f *FakeRuntime) SetUsage(u domain.Usage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.usage = u
+}
+
+// SetSessionUsage overwrites the usage of one existing session.
+func (f *FakeRuntime) SetSessionUsage(sessionID string, u domain.Usage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.sessions[sessionID]; ok {
+		s.session.Usage = u
+	}
+}
+
+// CompleteTurn moves one turn to a terminal status and, when content is
+// non-empty, appends the assistant message a runtime would produce. It returns
+// false when the session or turn does not exist.
+func (f *FakeRuntime) CompleteTurn(sessionID, turnID, status, finishReason, errorCode, errorMessage, content string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		return false
+	}
+	for i := range s.turns {
+		if s.turns[i].ID != turnID {
+			continue
+		}
+		s.turns[i].Status = status
+		s.turns[i].FinishReason = finishReason
+		s.turns[i].ErrorCode = errorCode
+		s.turns[i].ErrorMessage = errorMessage
+		if content != "" {
+			id := fakeIDSeq.Add(1)
+			s.messages = append(s.messages, runtime.Message{
+				ID:      fmt.Sprintf("msg_%d", id),
+				TurnID:  turnID,
+				Seq:     int64(len(s.messages) + 1),
+				Role:    "assistant",
+				Content: content,
+			})
+		}
+		s.session.Status = status
+		return true
+	}
+	return false
 }
 
 // SetFailCreateSession makes POST /v1/sessions return 500 until cleared.
@@ -147,6 +209,28 @@ func (f *FakeRuntime) CreateSessionRequests() []runtime.CreateSessionRequest {
 	return append([]runtime.CreateSessionRequest(nil), f.createInputs...)
 }
 
+// Session returns a snapshot of one session when it exists.
+func (f *FakeRuntime) Session(sessionID string) (runtime.Session, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		return runtime.Session{}, false
+	}
+	return s.session, true
+}
+
+// Messages returns the messages stored for one session in sequence order.
+func (f *FakeRuntime) Messages(sessionID string) []runtime.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		return nil
+	}
+	return append([]runtime.Message(nil), s.messages...)
+}
+
 // CancelCalls returns how many POST /cancel calls the fake served.
 func (f *FakeRuntime) CancelCalls() int {
 	f.mu.Lock()
@@ -170,8 +254,7 @@ func (f *FakeRuntime) handleCreateSession(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "invalid_request", "provider, model and workspace are required", false)
 		return
 	}
-	f.seq++
-	id := fmt.Sprintf("ses_%d", f.seq)
+	id := fmt.Sprintf("ses_%d", fakeIDSeq.Add(1))
 	sess := runtime.Session{
 		ID:        id,
 		Status:    "running",
@@ -179,6 +262,7 @@ func (f *FakeRuntime) handleCreateSession(w http.ResponseWriter, r *http.Request
 		Model:     req.Model,
 		Workspace: req.Workspace,
 		Metadata:  req.Metadata,
+		Usage:     f.usage,
 	}
 	f.sessions[id] = &fakeSession{session: sess}
 	f.createInputs = append(f.createInputs, req)
@@ -232,15 +316,15 @@ func (f *FakeRuntime) handleSubmitTurn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	f.seq++
+	turnSeq := fakeIDSeq.Add(1)
 	turn := runtime.Turn{
-		ID:     fmt.Sprintf("trn_%d", f.seq),
+		ID:     fmt.Sprintf("trn_%d", turnSeq),
 		Seq:    int64(len(s.turns) + 1),
 		Status: f.turnStatus,
 	}
 	s.turns = append(s.turns, turn)
 	s.messages = append(s.messages, runtime.Message{
-		ID:      fmt.Sprintf("msg_%d", f.seq),
+		ID:      fmt.Sprintf("msg_%d", fakeIDSeq.Add(1)),
 		TurnID:  turn.ID,
 		Seq:     int64(len(s.messages) + 1),
 		Role:    "user",
@@ -287,6 +371,81 @@ func (f *FakeRuntime) handleListMessages(w http.ResponseWriter, r *http.Request)
 		"messages":       out,
 		"next_after_seq": next,
 	})
+}
+
+func (f *FakeRuntime) handleListTurns(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	out := make([]runtime.Turn, 0)
+	for _, t := range s.turns {
+		if t.Seq <= afterSeq {
+			continue
+		}
+		out = append(out, t)
+		if len(out) >= limit {
+			break
+		}
+	}
+	var next int64
+	if len(out) > 0 {
+		next = out[len(out)-1].Seq + 1
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"turns": out, "next_after_seq": next})
+}
+
+func (f *FakeRuntime) handleGetTurn(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	turnID := r.PathValue("turn_id")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	for _, t := range s.turns {
+		if t.ID == turnID {
+			writeJSON(w, http.StatusOK, t)
+			return
+		}
+	}
+	writeErr(w, http.StatusNotFound, "turn_not_found", "turn not found", false)
+}
+
+func (f *FakeRuntime) handleUsage(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"usage": s.session.Usage})
+}
+
+func (f *FakeRuntime) handleComplete(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	s.session.Status = "completed"
+	writeJSON(w, http.StatusOK, s.session)
 }
 
 func (f *FakeRuntime) handleCancel(w http.ResponseWriter, r *http.Request) {

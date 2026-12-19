@@ -63,7 +63,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attempt_id}/result", s.handleAttemptResult)
 	s.mux.HandleFunc("POST /v1/tasks/{id}/handoff", s.handleHandoff)
 
-	// >>> W-12 TODO: dispatch/reconcile is internal; HTTP exposes result reports.
+	// Dispatch/reconcile is internal to the scheduler; HTTP exposes commands,
+	// result reports and handoff only.
 	s.mux.HandleFunc("/v1/", s.handleNotImplemented)
 }
 

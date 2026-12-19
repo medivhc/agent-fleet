@@ -1,6 +1,6 @@
 // Command agent-fleet is the coordinator binary. It loads configuration,
-// migrates SQLite, registers nodes and runs the heartbeat prober (W-10). The
-// scheduler and task API are filled in by W-11/W-12.
+// acquires the process-level coordinator lock, migrates SQLite, registers
+// nodes, runs the heartbeat prober and scheduler, and serves the task API.
 package main
 
 import (
@@ -20,6 +20,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/api"
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/config"
+	"github.com/medivhc/agent-fleet/internal/coordlock"
 	"github.com/medivhc/agent-fleet/internal/discovery"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
@@ -27,8 +28,10 @@ import (
 	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/results"
+	"github.com/medivhc/agent-fleet/internal/routing"
 	"github.com/medivhc/agent-fleet/internal/runtime"
 	"github.com/medivhc/agent-fleet/internal/runtime/agentruntime"
+	"github.com/medivhc/agent-fleet/internal/scheduler"
 	"github.com/medivhc/agent-fleet/internal/store"
 )
 
@@ -69,6 +72,9 @@ func run(args []string) int {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "agent-fleet:", err)
+		if errors.Is(err, coordlock.ErrLocked) {
+			return 3
+		}
 		return 1
 	}
 	return 0
@@ -111,6 +117,17 @@ func runCoord(args []string) error {
 	if err := ensureDataDir(cfg.DataDir); err != nil {
 		return err
 	}
+	// Startup order §3.3: take the process lock before touching SQLite so a
+	// second coordinator exits instead of racing migrations or dispatch.
+	lock, err := coordlock.Acquire(filepath.Join(cfg.DataDir, "coordinator.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			log.Warn("coordinator lock release failed", "err", err)
+		}
+	}()
 	db, err := store.Open(context.Background(), filepath.Join(cfg.DataDir, "agent.db"))
 	if err != nil {
 		return err
@@ -163,41 +180,66 @@ func runCoord(args []string) error {
 		MaxBackoff:  cfg.Retry.MaxBackoff.Std(),
 		Jitter:      cfg.Retry.Jitter,
 	})
-	retryDone := make(chan struct{})
-	go func() {
-		defer close(retryDone)
-		ticker := time.NewTicker(cfg.ReconcileInterval.Std())
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				n, err := resSvc.PromoteDueRetries(ctx, cfg.MaxRunningTasks)
-				if err != nil {
-					log.Warn("retry promotion incomplete", "err", err)
-				} else if n > 0 {
-					log.Info("promoted retry tasks", "count", n)
-				}
-			}
-		}
-	}()
-
 	migrator := migration.New(db, rtFactory, migration.Options{
 		Clock: clock.System{},
 		IDs:   id.New(),
 	})
 
-	// >>> W-12 TODO: acquire <data_dir>/coordinator.lock, take the coordinator
-	// lease, and start the scheduler/dispatcher/reconciler claim loop.
+	router := routing.New(routing.Options{
+		WeightCapacity:   cfg.Routing.WeightCapacity,
+		WeightHealth:     cfg.Routing.WeightHealth,
+		WeightLatency:    cfg.Routing.WeightLatency,
+		WeightAffinity:   cfg.Routing.WeightAffinity,
+		WeightPreference: cfg.Routing.WeightPreference,
+		LatencyCapMS:     cfg.Routing.LatencyCapMS,
+	})
+	dispatcher := scheduler.NewHTTPDispatcher(scheduler.DispatcherDeps{
+		Store:   db,
+		Results: resSvc,
+		Runtime: rtFactory,
+		Clock:   clock.System{},
+		IDs:     id.New(),
+		Logger:  log,
+	})
+	sched := scheduler.New(scheduler.Deps{
+		Store:      db,
+		Registry:   reg,
+		Router:     router,
+		Runtime:    rtFactory,
+		Dispatcher: dispatcher,
+		Results:    resSvc,
+		Clock:      clock.System{},
+		IDs:        id.New(),
+		Logger:     log,
+		Options: scheduler.Options{
+			MaxRunningTasks:    cfg.MaxRunningTasks,
+			MaxQueue:           cfg.MaxQueue,
+			DispatchWorkers:    cfg.DispatchWorkers,
+			DefaultMaxAttempts: cfg.DefaultMaxAttempts,
+			LeaseTTL:           cfg.LeaseTTL.Std(),
+			ReconcileInterval:  cfg.ReconcileInterval.Std(),
+		},
+	})
+	if err := sched.Start(ctx); err != nil {
+		return fmt.Errorf("coord: start scheduler: %w", err)
+	}
+	stopScheduler := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace.Std())
+		defer cancel()
+		if err := sched.Stop(shutdownCtx); err != nil {
+			log.Warn("scheduler stop incomplete", "err", err)
+		}
+	}
+
 	handler := api.New(api.Deps{
-		Store:    db,
-		Registry: reg,
-		Results:  resSvc,
-		Migrator: migrator,
-		Clock:    clock.System{},
-		IDs:      id.New(),
-		Version:  version,
+		Store:     db,
+		Scheduler: sched,
+		Registry:  reg,
+		Results:   resSvc,
+		Migrator:  migrator,
+		Clock:     clock.System{},
+		IDs:       id.New(),
+		Version:   version,
 	}).Handler()
 
 	httpSrv := &http.Server{
@@ -218,7 +260,7 @@ func runCoord(args []string) error {
 	case err := <-errCh:
 		stop()
 		<-proberDone
-		<-retryDone
+		stopScheduler()
 		return fmt.Errorf("coord: serve: %w", err)
 	case <-ctx.Done():
 	}
@@ -227,10 +269,11 @@ func runCoord(args []string) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace.Std())
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		stopScheduler()
 		return fmt.Errorf("coord: shutdown: %w", err)
 	}
 	<-proberDone
-	<-retryDone
+	stopScheduler()
 	log.Info("coord stopped")
 	return nil
 }

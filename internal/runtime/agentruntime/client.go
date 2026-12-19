@@ -1,9 +1,10 @@
-// Package agentruntime is the concrete agent-runtime HTTP/SSE client. W-02
-// only fixes the constructor and method set; W-12 implements the wire calls,
-// SSE parsing, error classification and reconciliation.
+// Package agentruntime is the concrete agent-runtime HTTP/SSE client: session
+// and turn lifecycle calls, paginated turns/messages, usage, completion,
+// cancellation, SSE event streaming and runtime error-envelope mapping.
 package agentruntime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -47,14 +48,10 @@ func New(opts Options) (*Client, error) {
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second} // W-12 refines per-call timeouts
+		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Client{baseURL: base, token: opts.Token, http: hc}, nil
 }
-
-// >>> W-12 TODO: implement the remaining §8.1 endpoints, SSE replay and error
-// mapping. W-10 implements health/version because the heartbeat prober needs
-// exactly those two calls.
 
 // Health calls GET /v1/healthz. Any 2xx is healthy.
 func (c *Client) Health(ctx context.Context) error {
@@ -199,12 +196,80 @@ func (c *Client) SubmitTurn(ctx context.Context, sessionID, input, idempotencyKe
 	return out, nil
 }
 
-func (c *Client) GetTurn(context.Context, string, string) (runtime.Turn, error) {
-	return runtime.Turn{}, fmt.Errorf("agentruntime.GetTurn: %w", domain.ErrNotImplemented)
+// GetTurn calls GET /v1/sessions/{id}/turns/{turn_id}.
+func (c *Client) GetTurn(ctx context.Context, sessionID, turnID string) (runtime.Turn, error) {
+	if sessionID == "" || turnID == "" {
+		return runtime.Turn{}, fmt.Errorf("agentruntime.GetTurn: session id and turn id are required")
+	}
+	var out runtime.Turn
+	if err := c.getJSON(ctx, "/v1/sessions/"+sessionID+"/turns/"+turnID, &out); err != nil {
+		return runtime.Turn{}, fmt.Errorf("agentruntime.GetTurn: %w", err)
+	}
+	return out, nil
 }
 
-func (c *Client) ListTurns(context.Context, string, int64, int) ([]runtime.Turn, int64, error) {
-	return nil, 0, fmt.Errorf("agentruntime.ListTurns: %w", domain.ErrNotImplemented)
+// ListTurns calls GET /v1/sessions/{id}/turns?after_seq=&limit= and accepts
+// either {"turns":[...],"next_after_seq":n}, {"items":[...]} or a bare array.
+func (c *Client) ListTurns(ctx context.Context, sessionID string, afterSeq int64, limit int) ([]runtime.Turn, int64, error) {
+	if sessionID == "" {
+		return nil, 0, fmt.Errorf("agentruntime.ListTurns: session id is required")
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	path := "/v1/sessions/" + sessionID + "/turns?after_seq=" +
+		strconv.FormatInt(afterSeq, 10) + "&limit=" + strconv.Itoa(limit)
+	req, err := c.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListTurns: %w", err)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListTurns: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, 0, decodeHTTPError(resp)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListTurns: read: %w", err)
+	}
+	var envelope struct {
+		Turns        []runtime.Turn `json:"turns"`
+		Items        []runtime.Turn `json:"items"`
+		NextAfterSeq int64          `json:"next_after_seq"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil &&
+		(envelope.Turns != nil || envelope.Items != nil || envelope.NextAfterSeq > 0) {
+		turns := envelope.Turns
+		if turns == nil {
+			turns = envelope.Items
+		}
+		next := envelope.NextAfterSeq
+		if next == 0 {
+			for _, t := range turns {
+				if t.Seq > next {
+					next = t.Seq
+				}
+			}
+			if next > 0 {
+				next++
+			}
+		}
+		return turns, next, nil
+	}
+	var flat []runtime.Turn
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListTurns: decode: %w", err)
+	}
+	var next int64
+	for _, t := range flat {
+		if t.Seq >= next {
+			next = t.Seq + 1
+		}
+	}
+	return flat, next, nil
 }
 
 // ListMessages calls GET /v1/sessions/{id}/messages?after_seq=&limit= and
@@ -267,8 +332,104 @@ func (c *Client) ListMessages(ctx context.Context, sessionID string, afterSeq in
 	return flat, next, nil
 }
 
-func (c *Client) Events(context.Context, string, int64) (<-chan runtime.Event, error) {
-	return nil, fmt.Errorf("agentruntime.Events: %w", domain.ErrNotImplemented)
+// Events opens the SSE stream at GET /v1/sessions/{id}/events. The returned
+// channel closes when the stream ends or ctx is cancelled. A zero HTTP timeout
+// is used for the streaming request even if the JSON client has one, because a
+// long turn can easily outlive a request/response timeout.
+func (c *Client) Events(ctx context.Context, sessionID string, afterEventID int64) (<-chan runtime.Event, error) {
+	if sessionID == "" {
+		return nil, fmt.Errorf("agentruntime.Events: session id is required")
+	}
+	path := "/v1/sessions/" + sessionID + "/events?after_event_id=" + strconv.FormatInt(afterEventID, 10)
+	req, err := c.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("agentruntime.Events: %w", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if afterEventID > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(afterEventID, 10))
+	}
+	hc := *c.http
+	hc.Timeout = 0
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("agentruntime.Events: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		return nil, fmt.Errorf("agentruntime.Events: %w", decodeHTTPError(resp))
+	}
+	out := make(chan runtime.Event)
+	go func() {
+		defer close(out)
+		defer resp.Body.Close()
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		var (
+			id   int64
+			typ  string
+			data []byte
+		)
+		emit := func() bool {
+			if typ == "" && len(data) == 0 {
+				id, typ, data = 0, "", nil
+				return true
+			}
+			ev := runtime.Event{ID: id, Type: typ, Data: append(json.RawMessage(nil), data...)}
+			if ev.Type == "" || ev.ID == 0 {
+				var nested runtime.Event
+				if json.Unmarshal(data, &nested) == nil {
+					if ev.Type == "" {
+						ev.Type = nested.Type
+					}
+					if ev.ID == 0 {
+						ev.ID = nested.ID
+					}
+				}
+			}
+			id, typ, data = 0, "", nil
+			select {
+			case out <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				if !emit() {
+					return
+				}
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			field, value, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			value = strings.TrimPrefix(value, " ")
+			switch field {
+			case "id":
+				if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil {
+					id = n
+				}
+			case "event":
+				typ = strings.TrimSpace(value)
+			case "data":
+				if len(data) > 0 {
+					data = append(data, '\n')
+				}
+				data = append(data, value...)
+			}
+		}
+		if len(data) > 0 || typ != "" {
+			emit()
+		}
+	}()
+	return out, nil
 }
 
 // Cancel calls POST /v1/sessions/{id}/cancel and returns the number of
@@ -283,10 +444,57 @@ func (c *Client) Cancel(ctx context.Context, sessionID string) (int, error) {
 	return out.Cancelled, nil
 }
 
-func (c *Client) Complete(context.Context, string) error {
-	return fmt.Errorf("agentruntime.Complete: %w", domain.ErrNotImplemented)
+// Complete calls POST /v1/sessions/{id}/complete, moving the session to a
+// terminal state so no further turns can be submitted.
+func (c *Client) Complete(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return fmt.Errorf("agentruntime.Complete: session id is required")
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/sessions/"+sessionID+"/complete", "", nil, nil); err != nil {
+		return fmt.Errorf("agentruntime.Complete: %w", err)
+	}
+	return nil
 }
 
-func (c *Client) Usage(context.Context, string) (domain.Usage, error) {
-	return domain.Usage{}, fmt.Errorf("agentruntime.Usage: %w", domain.ErrNotImplemented)
+// Usage calls GET /v1/sessions/{id}/usage and accepts either a bare Usage
+// object or {"usage":{...}}. Older runtimes without the endpoint fall back to
+// the usage embedded in GET /v1/sessions/{id}.
+func (c *Client) Usage(ctx context.Context, sessionID string) (domain.Usage, error) {
+	if sessionID == "" {
+		return domain.Usage{}, fmt.Errorf("agentruntime.Usage: session id is required")
+	}
+	req, err := c.request(ctx, http.MethodGet, "/v1/sessions/"+sessionID+"/usage", nil)
+	if err != nil {
+		return domain.Usage{}, fmt.Errorf("agentruntime.Usage: %w", err)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return domain.Usage{}, fmt.Errorf("agentruntime.Usage: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		sess, serr := c.GetSession(ctx, sessionID)
+		if serr != nil {
+			return domain.Usage{}, fmt.Errorf("agentruntime.Usage fallback: %w", serr)
+		}
+		return sess.Usage, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return domain.Usage{}, fmt.Errorf("agentruntime.Usage: %w", decodeHTTPError(resp))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return domain.Usage{}, fmt.Errorf("agentruntime.Usage: read: %w", err)
+	}
+	var envelope struct {
+		Usage *domain.Usage `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Usage != nil {
+		return *envelope.Usage, nil
+	}
+	var direct domain.Usage
+	if err := json.Unmarshal(raw, &direct); err != nil {
+		return domain.Usage{}, fmt.Errorf("agentruntime.Usage: decode: %w", err)
+	}
+	return direct, nil
 }

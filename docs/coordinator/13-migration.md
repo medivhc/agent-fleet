@@ -141,8 +141,8 @@
 ## 7. 未完成 / 后续
 
 - **自动触发**：节点 offline/quarantined 或 `session_not_found` 时的自动迁移
-  需要 scheduler/dispatch worker 对账循环调用 `migrator.Plan/Execute`；本包只交付
-  人工 handoff。
+  需要 scheduler dispatch/reconcile 循环调用 `migrator.Plan/Execute`；W-15 已提供
+  reconciler 循环，但尚未接入自动迁移，本包当前交付人工 handoff。
 - **容量与版本校验**：Plan 当前检查健康与能力，未硬校验 `max_concurrent` 余量
   与节点版本兼容矩阵（由人工 handoff 与后续调度补足）。
 - **旧 session 未完成 tool call**：设计中的“等 cancel 落盘或补合成结果”尚未做

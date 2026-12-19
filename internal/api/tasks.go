@@ -293,6 +293,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if !isNew {
 		status = http.StatusOK
 	}
+	if isNew && s.deps.Scheduler != nil {
+		_ = s.deps.Scheduler.Enqueue(r.Context(), created.ID)
+	}
 	writeJSON(w, status, taskCreatedResponse{
 		ID:        string(created.ID),
 		State:     created.State,
@@ -490,7 +493,15 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := domain.TaskID(r.PathValue("id"))
-	n, err := s.deps.Store.CancelTask(r.Context(), id, requestActor(r))
+	var (
+		n   int
+		err error
+	)
+	if s.deps.Scheduler != nil {
+		n, err = s.deps.Scheduler.Cancel(r.Context(), id)
+	} else {
+		n, err = s.deps.Store.CancelTask(r.Context(), id, requestActor(r))
+	}
 	if errors.Is(err, domain.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "task_not_found", "task not found", false)
 		return
@@ -513,7 +524,17 @@ func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := domain.TaskID(r.PathValue("id"))
-	t, err := s.deps.Store.RetryTask(r.Context(), id, requestActor(r))
+	var (
+		t   domain.Task
+		err error
+	)
+	if s.deps.Scheduler != nil {
+		if err = s.deps.Scheduler.Retry(r.Context(), id); err == nil {
+			t, err = s.deps.Store.GetTask(r.Context(), id)
+		}
+	} else {
+		t, err = s.deps.Store.RetryTask(r.Context(), id, requestActor(r))
+	}
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
 		writeError(w, http.StatusNotFound, "task_not_found", "task not found", false)

@@ -1,7 +1,7 @@
 # W-10 节点注册与心跳（实现说明）
 
 > 对应设计：[`docs/DESIGN.md`](../DESIGN.md) §3、§4.2、§4.5、§6、§12.6。
-> 状态：2026-12-13 实现完成；W-11 起的任务调度仍为 `TODO`。
+> 状态：2026-12-13 实现完成；任务调度于 W-15 接入（见 `docs/coordinator/15-e2e.md`）。
 
 ## 1. 已实现
 
@@ -18,12 +18,13 @@
 
 ## 2. 启动顺序
 
-1. 加载配置、打开 SQLite、执行迁移。
+1. 加载配置、创建数据目录并获取 `coordinator.lock`、打开 SQLite、执行迁移。
 2. 把 `nodes[]` 转成 `discovery.Spec`，逐个 `Registry.Register`；首次注册为
    `pending`，重启保留已有状态。
 3. 做一次探测 sweep（上限 5s），失败只记日志，不阻塞启动。
-4. 启动 HTTP server 与周期 prober（`heartbeat_interval`，单次探测上限 2s）。
-5. 退出时取消 prober，等待其结束。
+4. 启动 HTTP server、周期 prober（`heartbeat_interval`，单次探测上限 2s）与
+   scheduler/reconciler 循环。
+5. 退出时取消 prober、等待 scheduler worker，并释放文件锁/数据库。
 
 ## 3. 状态机
 
@@ -69,7 +70,9 @@ quarantined ──probe ok──▶ quarantined（需人工 resume）
 
 ## 6. 未覆盖（后续工作项）
 
-- 任务/attempt 存储与调度（W-11）。
-- 真实派发、SSE 对账、结果汇聚（W-12）。
-- 协调者文件锁、`coordinator_lease`、HTTP API 鉴权（W-11/W-15）。
+- 任务/attempt 存储与调度已由 W-11/W-15 补齐（`internal/scheduler`）。
+- 真实 HTTP 派发/对账与结果汇聚已由 W-12/W-15 补齐；dispatcher 当前轮询对账，
+  runtime SSE 流式订阅（`Events` 客户端已实现）待接入。
+- 协调者进程锁已由 W-15 补齐（`internal/coordlock`）；`coordinator_lease` 与
+  HTTP API 鉴权仍待后续工作项。
 - 动态注册（V2）与 nexus 发现实现（V2）。
