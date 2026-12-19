@@ -149,6 +149,7 @@ func (s *service) Register(ctx context.Context, spec NodeSpec) (domain.Node, err
 	if err := s.deps.Store.UpsertNode(ctx, n); err != nil {
 		return domain.Node{}, err
 	}
+	s.publishHealthyMetric(n.ID, n.Status)
 	s.recordAudit("registry", "node.registered", n.ID, map[string]any{
 		"endpoint":       n.Endpoint,
 		"max_concurrent": n.MaxConcurrent,
@@ -231,9 +232,21 @@ func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
 	return nil
 }
 
-// Snapshot returns the current node list, ordered by id by the store.
+// Snapshot returns the current node list, ordered by id by the store, with
+// Running/Queued/Load computed from persisted task_attempts (§6.4).
 func (s *service) Snapshot(ctx context.Context) ([]domain.Node, error) {
-	return s.deps.Store.ListNodes(ctx)
+	nodes, err := s.deps.Store.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	counts, err := s.deps.Store.ListNodeAttemptCounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		nodes[i].ApplyAttemptCounts(counts[nodes[i].ID])
+	}
+	return nodes, nil
 }
 
 // Mark applies an operator transition. resume is represented as NodePending:
@@ -285,6 +298,7 @@ func (s *service) Mark(ctx context.Context, id domain.NodeID, st domain.NodeStat
 }
 
 func (s *service) recordTransition(actor string, id domain.NodeID, from, to domain.NodeStatus, action, reason string) {
+	s.publishHealthyMetric(id, to)
 	if s.deps.Audit == nil {
 		return
 	}
@@ -306,14 +320,20 @@ func (s *service) recordTransition(actor string, id domain.NodeID, from, to doma
 	_ = s.deps.Audit.Append(context.Background(), audit.Event{
 		TS: now, Actor: actor, Action: action, NodeID: &id, Detail: raw,
 	})
-	if s.deps.Metrics != nil {
-		val := 0.0
-		if to == domain.NodeHealthy || to == domain.NodeDegraded {
-			val = 1.0
-		}
-		s.deps.Metrics.Gauge("fleet_node_healthy", val, map[string]string{"node": string(id)})
-		s.deps.Metrics.Gauge("fleet_node_running", float64(0), map[string]string{"node": string(id)})
+}
+
+// publishHealthyMetric keeps fleet_node_healthy in sync with transitions even
+// when audit recording is not configured. fleet_node_running is owned by the
+// scheduler, which derives it from active attempts.
+func (s *service) publishHealthyMetric(id domain.NodeID, status domain.NodeStatus) {
+	if s.deps.Metrics == nil {
+		return
 	}
+	val := 0.0
+	if status == domain.NodeHealthy || status == domain.NodeDegraded {
+		val = 1.0
+	}
+	s.deps.Metrics.Gauge("fleet_node_healthy", val, map[string]string{"node": string(id)})
 }
 
 func (s *service) recordAudit(actor, action string, id domain.NodeID, detail map[string]any) {

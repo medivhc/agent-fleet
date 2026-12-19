@@ -65,7 +65,7 @@ type Metrics interface {
 | `fleet_tasks_inflight` | gauge | `fleet_tasks_inflight N` |
 | `fleet_queue_depth` | gauge | `fleet_queue_depth N` |
 | `fleet_node_healthy{node=...}` | gauge | 每节点 0/1 |
-| `fleet_node_running{node=...}` | gauge | 预留值（当前 0），不再渲染为直方图 |
+| `fleet_node_running{node=...}` | gauge | 节点活动 attempt 数（W-24 起为真实值） |
 | `fleet_dispatch_latency_seconds` | histogram | 有限桶 + `le="+Inf"` + `_count` + `_sum` |
 
 ## 4. 测试
@@ -87,6 +87,7 @@ type Metrics interface {
 
 - 指标名称和标签不变；修复后 gauge 直接暴露为 `<name>`，histogram 增加 `+Inf` 桶、
   `# TYPE` 行与规范化转义；
-- `fleet_node_running` 仍为预留守恒 0 的 gauge（真正 running 计数需后续按节点统计）；
+- `fleet_node_running` 的真实按节点统计已由 W-24 补齐，见
+  [`24-node-running-metrics.md`](24-node-running-metrics.md)；
 - 物理迁移（workspace/runtime session export/import）与真机 Termux 回归仍按
   README 所列后续工作项推进。

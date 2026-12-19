@@ -20,8 +20,8 @@
 | `fleet_tasks_total{state=...}` | counter | 任务终态计数（succeeded/failed/cancelled） |
 | `fleet_tasks_inflight` | gauge | 当前 in-flight attempt 数（`Metrics.Gauge`） |
 | `fleet_queue_depth` | gauge | 当前 queued 任务数（`Metrics.Gauge`） |
-| `fleet_node_healthy{node=...}` | gauge | 节点健康状态（1=healthy/degraded） |
-| `fleet_node_running{node=...}` | gauge | 节点 running 计数（预留，当前 0） |
+| `fleet_node_healthy{node=...}` | gauge | 节点健康状态（1=healthy/degraded，0=其他） |
+| `fleet_node_running{node=...}` | gauge | 节点活动 attempt 数（`dispatching`+`running`） |
 | `fleet_dispatch_latency_seconds` | histogram | 单次 dispatch 耗时（累计有限桶 + `+Inf` + sum/count） |
 | `fleet_retry_total{reason=...}` | counter | 手动/调度重试计数 |
 | `fleet_retry_promoted_total` | counter | 退避到期晋升计数 |
@@ -46,6 +46,10 @@
 W-23 已把 gauge 从 `Observe` 拆分为独立 `Metrics.Gauge`，并为直方图补齐
 `le="+Inf"` 桶、`# TYPE` 声明和标签转义，详见
 [`23-prometheus-metrics.md`](23-prometheus-metrics.md)。
+
+W-24 已把 `fleet_node_running` 改为按持久化 `task_attempts` 真实统计，并让
+`/v1/nodes` 与路由快照返回真实 `running/queued/load`，详见
+[`24-node-running-metrics.md`](24-node-running-metrics.md)。
 
 迁移运维可见性（`GET /v1/tasks/{id}/migrations`、自动迁移事件/审计/指标）见
 [`18-auto-migration.md`](18-auto-migration.md)。

@@ -308,6 +308,7 @@ func (s *scheduler) queueTick(ctx context.Context) {
 		}
 		return
 	}
+	s.publishNodeMetrics(nodes)
 
 	for {
 		if ctx.Err() != nil {
@@ -329,6 +330,24 @@ func (s *scheduler) queueTick(ctx context.Context) {
 	}
 }
 
+// publishNodeMetrics refreshes the per-node health and running gauges from the
+// persisted node snapshot. Running includes dispatching+running attempts, so
+// recovered attempts and attempts reconciled after restart are counted too.
+func (s *scheduler) publishNodeMetrics(nodes []domain.Node) {
+	if s.deps.Metrics == nil {
+		return
+	}
+	for _, n := range nodes {
+		healthy := 0.0
+		if n.Status == domain.NodeHealthy || n.Status == domain.NodeDegraded {
+			healthy = 1.0
+		}
+		labels := map[string]string{"node": string(n.ID)}
+		s.deps.Metrics.Gauge("fleet_node_healthy", healthy, labels)
+		s.deps.Metrics.Gauge("fleet_node_running", float64(n.Running), labels)
+	}
+}
+
 func (s *scheduler) activeSnapshot() []domain.AttemptID {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -344,26 +363,23 @@ func (s *scheduler) nodeSnapshot(ctx context.Context) ([]domain.Node, error) {
 	var err error
 	if s.deps.Registry != nil {
 		nodes, err = s.deps.Registry.Snapshot(ctx)
-	} else {
-		nodes, err = s.deps.Store.ListNodes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return nodes, nil
 	}
+	nodes, err = s.deps.Store.ListNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	counts := make(map[domain.NodeID]int)
-	for _, nid := range s.active {
-		counts[nid]++
+	counts, err := s.deps.Store.ListNodeAttemptCounts(ctx)
+	if err != nil {
+		return nil, err
 	}
-	s.mu.Unlock()
-	out := make([]domain.Node, len(nodes))
-	copy(out, nodes)
-	for i := range out {
-		if add := counts[out[i].ID]; add > 0 {
-			out[i].Running += add
-		}
+	for i := range nodes {
+		nodes[i].ApplyAttemptCounts(counts[nodes[i].ID])
 	}
-	return out, nil
+	return nodes, nil
 }
 
 // claimOne claims at most one queued task. The caller holds one semaphore slot
@@ -447,6 +463,20 @@ func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node, migration
 		s.active[cl.Attempt.ID] = decision.NodeID
 		s.mu.Unlock()
 
+		// Reflect the newly claimed attempt in this tick's routing snapshot so
+		// subsequent claims in the same batch respect max_concurrent.
+		for i := range nodes {
+			if nodes[i].ID != decision.NodeID {
+				continue
+			}
+			nodes[i].ApplyAttemptCounts(domain.NodeAttemptCounts{
+				Running: nodes[i].Running + 1,
+				Queued:  nodes[i].Queued,
+			})
+			s.publishNodeMetrics(nodes[i : i+1])
+			break
+		}
+
 		s.workers.Add(1)
 		go s.runWorker(ctx, cl, node)
 		return true
@@ -461,6 +491,7 @@ func (s *scheduler) runWorker(ctx context.Context, cl domain.Claim, node domain.
 		s.mu.Lock()
 		delete(s.active, cl.Attempt.ID)
 		s.mu.Unlock()
+		s.refreshNodeRunningMetric(cl.Attempt.NodeID)
 		s.signalWake()
 	}()
 	_, err := s.deps.Dispatcher.Dispatch(ctx, cl.Task, node, cl.Attempt)
@@ -468,6 +499,22 @@ func (s *scheduler) runWorker(ctx context.Context, cl domain.Claim, node domain.
 		s.deps.Logger.Warn("dispatch ended with error",
 			"task_id", cl.Task.ID, "attempt_id", cl.Attempt.ID, "err", err)
 	}
+}
+
+// refreshNodeRunningMetric publishes the persisted active-attempt count for one
+// node immediately after a worker ends instead of waiting for the next tick.
+func (s *scheduler) refreshNodeRunningMetric(id domain.NodeID) {
+	if s.deps.Metrics == nil || s.deps.Store == nil || id == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	counts, err := s.deps.Store.ListNodeAttemptCounts(ctx)
+	if err != nil {
+		return
+	}
+	s.deps.Metrics.Gauge("fleet_node_running", float64(counts[id].Running),
+		map[string]string{"node": string(id)})
 }
 
 func (s *scheduler) expireQueued(ctx context.Context, t domain.Task, now time.Time) {
