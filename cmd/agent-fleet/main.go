@@ -32,6 +32,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/routing"
 	"github.com/medivhc/agent-fleet/internal/runtime"
 	"github.com/medivhc/agent-fleet/internal/runtime/agentruntime"
+	"github.com/medivhc/agent-fleet/internal/runtime/platoon"
 	"github.com/medivhc/agent-fleet/internal/scheduler"
 	"github.com/medivhc/agent-fleet/internal/store"
 )
@@ -245,14 +246,10 @@ func runCoord(args []string) error {
 		WeightPreference: cfg.Routing.WeightPreference,
 		LatencyCapMS:     cfg.Routing.LatencyCapMS,
 	})
-	dispatcher := scheduler.NewHTTPDispatcher(scheduler.DispatcherDeps{
-		Store:   db,
-		Results: resSvc,
-		Runtime: rtFactory,
-		Clock:   clock.System{},
-		IDs:     id.New(),
-		Logger:  log,
-	})
+	dispatcher, err := buildDispatcher(cfg, db, resSvc, rtFactory, log)
+	if err != nil {
+		return fmt.Errorf("coord: %w", err)
+	}
 	sched := scheduler.New(scheduler.Deps{
 		Store:      db,
 		Registry:   reg,
@@ -267,12 +264,14 @@ func runCoord(args []string) error {
 		IDs:        id.New(),
 		Logger:     log,
 		Options: scheduler.Options{
-			MaxRunningTasks:    cfg.MaxRunningTasks,
-			MaxQueue:           cfg.MaxQueue,
-			DispatchWorkers:    cfg.DispatchWorkers,
-			DefaultMaxAttempts: cfg.DefaultMaxAttempts,
-			LeaseTTL:           cfg.LeaseTTL.Std(),
-			ReconcileInterval:  cfg.ReconcileInterval.Std(),
+			MaxRunningTasks:        cfg.MaxRunningTasks,
+			MaxQueue:               cfg.MaxQueue,
+			DispatchWorkers:        cfg.DispatchWorkers,
+			DefaultMaxAttempts:     cfg.DefaultMaxAttempts,
+			LeaseTTL:               cfg.LeaseTTL.Std(),
+			ReconcileInterval:      cfg.ReconcileInterval.Std(),
+			AutoMigrateBackoff:     cfg.AutoMigration.Backoff.Std(),
+			AutoMigrateMaxFailures: cfg.AutoMigration.MaxFailures,
 		},
 	})
 	if err := sched.Start(ctx); err != nil {
@@ -365,8 +364,23 @@ func runDoctor(args []string) error {
 	fmt.Printf("listen: %s\n", cfg.Listen)
 	fmt.Printf("data_dir: %s\n", cfg.DataDir)
 	fmt.Printf("nodes: %d configured\n", len(cfg.Nodes))
+	fmt.Printf("dispatcher: mode=%s poll=%s sse_silence=%s fallback_poll=%s progress_throttle=%s\n",
+		cfg.Dispatcher.Mode, cfg.Dispatcher.PollInterval.Std(), cfg.Dispatcher.SSESilenceTimeout.Std(),
+		cfg.Dispatcher.FallbackPollInterval.Std(), cfg.Dispatcher.ProgressThrottle.Std())
+	fmt.Printf("auto_migration: backoff=%s max_failures=%d\n",
+		cfg.AutoMigration.Backoff.Std(), cfg.AutoMigration.MaxFailures)
+	if cfg.Platoon.Endpoint != "" || cfg.Dispatcher.Mode == "platoon" {
+		fmt.Printf("platoon: endpoint=%s default_to=%s token=%t\n",
+			cfg.Platoon.Endpoint, cfg.Platoon.DefaultTo, cfg.Platoon.TokenFile != "")
+	}
 
 	failures := 0
+	if cfg.Dispatcher.Mode == "platoon" && cfg.Platoon.TokenFile != "" {
+		if _, err := os.Stat(cfg.Platoon.TokenFile); err != nil {
+			fmt.Printf("platoon: token_file: %v\n", err)
+			failures++
+		}
+	}
 	for _, n := range cfg.Nodes {
 		if n.TokenFile != "" {
 			if _, err := os.Stat(n.TokenFile); err != nil {
@@ -485,6 +499,52 @@ func buildRuntimeFactory(cfg config.Config, log *slog.Logger) runtime.RuntimeFac
 		}
 	}
 	return agentruntime.NewFactory(opts)
+}
+
+// buildDispatcher selects the execution backend from config. agent-runtime mode
+// wires the configured SSE/poll timings into HTTPDispatcher; platoon mode
+// builds the outgoing platoon client/adapter and its persisting scheduler
+// dispatcher using the same poll backoff settings exposed to operators.
+func buildDispatcher(cfg config.Config, db store.Store, resSvc *results.Service, rtFactory runtime.RuntimeFactory, log *slog.Logger) (scheduler.Dispatcher, error) {
+	if cfg.Dispatcher.Mode == "platoon" {
+		token := readToken(cfg.Platoon.TokenFile)
+		if cfg.Platoon.TokenFile != "" && token == "" {
+			log.Warn("platoon token file unreadable or empty", "file", cfg.Platoon.TokenFile)
+		}
+		client, err := platoon.New(platoon.Options{
+			BaseURL:    cfg.Platoon.Endpoint,
+			Token:      token,
+			HTTPClient: &http.Client{Timeout: cfg.Platoon.HTTPTimeout.Std()},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("platoon client: %w", err)
+		}
+		adapter := platoon.NewAdapter(client, platoon.AdapterOptions{
+			DefaultTo: cfg.Platoon.DefaultTo,
+			Clock:     clock.System{},
+			Poll: platoon.PollOptions{
+				InitialDelay: cfg.Platoon.Poll.InitialDelay.Std(),
+				MaxDelay:     cfg.Platoon.Poll.MaxDelay.Std(),
+				Multiplier:   cfg.Platoon.Poll.Multiplier,
+				Jitter:       cfg.Platoon.Poll.Jitter,
+			},
+		})
+		return platoon.NewDispatcher(adapter, platoon.DispatcherOptions{
+			Store: db, Results: resSvc, Clock: clock.System{}, Logger: log,
+		}), nil
+	}
+	return scheduler.NewHTTPDispatcher(scheduler.DispatcherDeps{
+		Store:                db,
+		Results:              resSvc,
+		Runtime:              rtFactory,
+		Clock:                clock.System{},
+		IDs:                  id.New(),
+		PollInterval:         cfg.Dispatcher.PollInterval.Std(),
+		SSESilenceTimeout:    cfg.Dispatcher.SSESilenceTimeout.Std(),
+		FallbackPollInterval: cfg.Dispatcher.FallbackPollInterval.Std(),
+		ProgressThrottle:     cfg.Dispatcher.ProgressThrottle.Std(),
+		Logger:               log,
+	}), nil
 }
 
 func readToken(path string) string {

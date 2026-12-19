@@ -105,6 +105,7 @@ attempt 终态/版本 CAS 被幂等拒绝。提交前若旧节点 dispatcher 恰
 ## 7. 未完成 / 后续
 
 - 物理迁移（workspace/文件归档、runtime session export/import）仍为 V2；
-- `AutoMigrateBackoff`/`AutoMigrateMaxFailures` 尚未暴露到 `config` JSON（使用默认值）；
+- `AutoMigrateBackoff`/`AutoMigrateMaxFailures` 已由 W-20 暴露到 `config` JSON
+  （`auto_migration.backoff`/`max_failures`），见 [`20-runtime-config.md`](20-runtime-config.md)；
 - 旧节点恢复后的强制取消/对账仍以 attempt 终态与 CAS 为主，未做旧 session 物理清理；
 - stale 迁移记录目前不主动标记失败，只允许后续 tick 重新 Plan。

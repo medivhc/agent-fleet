@@ -102,9 +102,9 @@
 
 ## 6. 未完成 / 后续
 
-- `coord` 配置尚未暴露 `SSESilenceTimeout` / `FallbackPollInterval` /
-  `ProgressThrottle`（当前使用默认值），与 platoon endpoint/token 的配置接线
-  一起留给后续配置工作项；
+- `coord` 配置已由 W-20 暴露 `SSESilenceTimeout` / `FallbackPollInterval` /
+  `ProgressThrottle`（`dispatcher.*`），并与 platoon endpoint/token 配置一起接线，
+  见 [`20-runtime-config.md`](20-runtime-config.md)；
 - `Reconcile` 的崩溃恢复路径仍按 reconcile tick 轮询 `GetTurn`，未为每个
   遗留 attempt 常驻 SSE 连接（避免协调者重启后连接数不可控）；
 - 物理迁移、真机 Termux 回归仍按 README 所列后续工作项推进。

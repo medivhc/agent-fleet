@@ -19,11 +19,34 @@
   },
   "routing": {
     "weight_capacity": 0.45,
-    "weight_health": 0.20,
+    "weight_health": 0.2,
     "weight_latency": 0.15,
-    "weight_affinity": 0.10,
-    "weight_preference": 0.10,
+    "weight_affinity": 0.1,
+    "weight_preference": 0.1,
     "latency_cap_ms": 2000
+  },
+  "dispatcher": {
+    "mode": "agent-runtime",
+    "poll_interval": "50ms",
+    "sse_silence_timeout": "90s",
+    "fallback_poll_interval": "15s",
+    "progress_throttle": "1s"
+  },
+  "auto_migration": {
+    "backoff": "5s",
+    "max_failures": 3
+  },
+  "platoon": {
+    "endpoint": "",
+    "token_file": "~/.agent-fleet/tokens/platoon.token",
+    "default_to": "agent-qa",
+    "http_timeout": "10s",
+    "poll": {
+      "initial_delay": "250ms",
+      "max_delay": "5s",
+      "multiplier": 2,
+      "jitter": 0.2
+    }
   },
   "nodes": [
     {
@@ -39,7 +62,9 @@
         "tools": "read_file,write_file,run_tests",
         "zone": "lan"
       },
-      "labels": {"tier": "fast"}
+      "labels": {
+        "tier": "fast"
+      }
     }
   ],
   "nexus": {
