@@ -92,6 +92,9 @@ func (p *Prober) ProbeOnce(ctx context.Context) error {
 	sem := make(chan struct{}, p.opts.MaxConcurrency)
 
 	for _, n := range nodes {
+		if domain.IsVirtualNodeEndpoint(n.Endpoint) {
+			continue // virtual executor node (platoon) is not probed via HTTP
+		}
 		if n.CooldownUntil != nil && now.Before(*n.CooldownUntil) {
 			continue // quarantined node in exponential backoff
 		}

@@ -127,10 +127,16 @@ func (s *service) Register(ctx context.Context, spec NodeSpec) (domain.Node, err
 	}
 
 	now := s.deps.Clock.Now()
+	status := domain.NodePending
+	if domain.IsVirtualNodeEndpoint(spec.Endpoint) {
+		// Virtual executor nodes have no agent-runtime endpoint to probe; they
+		// are healthy as long as they are registered.
+		status = domain.NodeHealthy
+	}
 	n := domain.Node{
 		ID:            domain.NodeID(spec.ID),
 		Endpoint:      spec.Endpoint,
-		Status:        domain.NodePending,
+		Status:        status,
 		Capabilities:  copyMap(spec.Capabilities),
 		Labels:        copyMap(spec.Labels),
 		MaxConcurrent: spec.MaxConcurrent,

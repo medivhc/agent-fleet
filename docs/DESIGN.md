@@ -337,12 +337,18 @@ MVP 不引入 YAML 依赖；配置用 JSON，支持环境变量覆盖和 `~` 展
   敏感值只从文件读，不从环境打印。
 - `dispatcher.mode` 默认 `agent-runtime`；设为 `platoon` 时必须配置 `platoon.endpoint`，
   由 platoon 承担执行与验收链，fleet 只做路由/租约记录与状态映射（W-20）。
-  `dispatcher.*` 调 SSE 静默/兜底/节流与轮询间隔，`auto_migration.*` 调自动迁移退避与
-  连续失败上限（默认 5s/3 次）。
+  设为 `hybrid` 时同时启用 agent-runtime 节点与 `platoon.node` 虚拟节点，任务按能力
+  路由到对应执行器（W-21）。`dispatcher.*` 调 SSE 静默/兜底/节流与轮询间隔，
+  `auto_migration.*` 调自动迁移退避与连续失败上限（默认 5s/3 次）。
 - `platoon.token_file` 仅保存 bearer token 文件路径，`~` 可展开；token 只读入内存，
   不写 DB/日志/API。`platoon.poll.*` 控制出站轮询退避（默认 250ms→5s、倍率 2、jitter 0.2）。
+- `platoon.node` 配置 hybrid 模式下的虚拟节点（`id` 默认 `platoon`、
+  `capabilities`/`labels` 默认 `executor=platoon`、`max_concurrent` 默认 4、`weight`
+  默认 1）；该节点以 `platoon://virtual` 注册为 healthy 且不被探针探测。
 - 实现说明：W-20 已接线上述配置与 `platoon.Dispatcher`，见
-  [`docs/coordinator/20-runtime-config.md`](coordinator/20-runtime-config.md)。
+  [`docs/coordinator/20-runtime-config.md`](coordinator/20-runtime-config.md)；
+  W-21 混合执行器与虚拟节点见
+  [`docs/coordinator/21-hybrid-platoon-routing.md`](coordinator/21-hybrid-platoon-routing.md)。
 
 ### 3.2 数据目录
 
@@ -2013,6 +2019,10 @@ fleet_migration_total{mode="logical",result="..."}
 - **fleet 作为 platoon 的执行器**：platoon 通过 `POST /tasks` 提交给 fleet 时，
   fleet 以 `source=platoon` 创建任务；结果由 platoon 侧轮询 fleet `GET /tasks/{id}`
   （W-14 可提供 webhook/回调，MVP 不做）。
+- **混合执行器（W-21）**：`dispatcher.mode=hybrid` 注册 `platoon.node` 虚拟节点
+  （`platoon://virtual`，注册即 healthy，探针跳过），与 agent-runtime 节点一起参与
+  能力/容量/权重路由；`scheduler.NodeDispatcher` 按节点/attempt 的 `node_id` 在
+  `HTTPDispatcher` 与 `platoon.Dispatcher` 间选择，覆盖派发、重启对账与取消。
 - 不把 fleet 的内部 attempt/节点细节暴露给 platoon；只映射 task state/result/error。
 
 ---

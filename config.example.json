@@ -46,6 +46,17 @@
       "max_delay": "5s",
       "multiplier": 2,
       "jitter": 0.2
+    },
+    "node": {
+      "id": "platoon",
+      "capabilities": {
+        "executor": "platoon"
+      },
+      "labels": {
+        "executor": "platoon"
+      },
+      "max_concurrent": 4,
+      "weight": 1.0
     }
   },
   "nodes": [

@@ -254,6 +254,38 @@ func TestOperatorTransitions(t *testing.T) {
 	}
 }
 
+func TestVirtualNodeRegistersHealthyAndIsNotProbed(t *testing.T) {
+	ctx := context.Background()
+	base := time.UnixMilli(1_700_000_000_000).UTC()
+	reg, clk, db := newTestRegistry(t, base)
+	spec := nodeSpec("platoon")
+	spec.Endpoint = domain.PlatoonVirtualEndpoint
+	spec.Capabilities = map[string]string{"executor": "platoon"}
+	n, err := reg.Register(ctx, spec)
+	if err != nil {
+		t.Fatalf("Register virtual: %v", err)
+	}
+	if n.Status != domain.NodeHealthy {
+		t.Fatalf("virtual node status = %s, want healthy", n.Status)
+	}
+
+	p := NewProber(reg, db, nil, clk, ProberOptions{Interval: time.Second, Timeout: time.Second})
+	if err := p.ProbeOnce(ctx); err != nil {
+		t.Fatalf("ProbeOnce with only virtual node: %v", err)
+	}
+	clk.Advance(2 * time.Minute)
+	if err := p.ProbeOnce(ctx); err != nil {
+		t.Fatalf("second ProbeOnce: %v", err)
+	}
+	got, err := reg.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Status != domain.NodeHealthy || got[0].FailureCount != 0 {
+		t.Fatalf("virtual node after probes = %+v", got)
+	}
+}
+
 func TestUnknownNode(t *testing.T) {
 	ctx := context.Background()
 	reg, _, _ := newTestRegistry(t, time.UnixMilli(1_700_000_000_000).UTC())
