@@ -311,8 +311,8 @@ func (s *service) recordTransition(actor string, id domain.NodeID, from, to doma
 		if to == domain.NodeHealthy || to == domain.NodeDegraded {
 			val = 1.0
 		}
-		s.deps.Metrics.Observe("fleet_node_healthy", val, map[string]string{"node": string(id)})
-		s.deps.Metrics.Observe("fleet_node_running", float64(0), map[string]string{"node": string(id)})
+		s.deps.Metrics.Gauge("fleet_node_healthy", val, map[string]string{"node": string(id)})
+		s.deps.Metrics.Gauge("fleet_node_running", float64(0), map[string]string{"node": string(id)})
 	}
 }
 

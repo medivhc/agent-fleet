@@ -13,14 +13,26 @@ import (
 func TestMetricsEndpointRendersPrometheus(t *testing.T) {
 	m := obs.NewPrometheusMetrics()
 	m.Inc("fleet_tasks_total", map[string]string{"state": "succeeded"})
+	m.Gauge("fleet_queue_depth", 7, nil)
+	m.Observe("fleet_dispatch_latency_seconds", 0.25, map[string]string{"node": "node-a"})
 	srv := New(Deps{Metrics: m})
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "fleet_tasks_total") {
-		t.Fatalf("body = %s", rec.Body.String())
+	body := rec.Body.String()
+	for _, want := range []string{
+		"fleet_tasks_total{state=\"succeeded\"} 1",
+		"fleet_queue_depth 7",
+		"fleet_dispatch_latency_seconds_bucket{node=\"node-a\",le=\"+Inf\"} 1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "fleet_queue_depth_bucket") {
+		t.Fatalf("gauge rendered as histogram: %s", body)
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
 		t.Fatalf("content-type = %q", ct)

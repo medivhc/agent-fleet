@@ -155,4 +155,6 @@ W-21 的 `dispatcher.mode=hybrid` 只从顶层 `platoon` 配置合成一个虚�
 
 - 物理迁移（workspace/runtime session export/import）仍为 V2；
 - 真机 Termux 回归仍需 Android 设备或 self-hosted runner；
-- Prometheus histogram 目前仍为观测值聚合（见 W-17 说明）。
+- Prometheus gauge/histogram 语义已由 W-23 规范化（gauge 单值、histogram 累计桶 +
+  `+Inf` + `# TYPE` + 标签转义），见
+  [`23-prometheus-metrics.md`](23-prometheus-metrics.md)。

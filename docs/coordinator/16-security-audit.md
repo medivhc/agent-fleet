@@ -143,4 +143,5 @@ hash = hex(SHA256(prev_hash || canonical))
 - platoon 适配器的运行时配置接线（已由 W-20 完成，见 [`20-runtime-config.md`](20-runtime-config.md)）；
 - dispatcher 自身的 runtime `GET /v1/sessions/{id}/events` 断线补齐接入；
 - 真机 Termux 回归；
-- 指标聚合为真正的 cumulative histogram（当前 bucket 计数为观测值本身，sum/count 正确）。
+- 指标聚合已由 W-23 规范化为真正独立的 gauge 与累计 histogram（含 `+Inf` 桶、
+  `# TYPE` 与标签转义），见 [`23-prometheus-metrics.md`](23-prometheus-metrics.md)。

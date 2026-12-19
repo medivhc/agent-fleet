@@ -31,11 +31,12 @@ func NewLogger(w io.Writer, level string) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lvl}))
 }
 
-// Metrics is the minimal counter/histogram surface the scheduler and API need.
-// W-02 ships a no-op implementation; a Prometheus/expvar adapter can be added
-// without touching callers.
+// Metrics is the minimal counter/gauge/histogram surface the scheduler and API
+// need. W-02 ships a no-op implementation; a Prometheus/expvar adapter can be
+// added without touching callers.
 type Metrics interface {
 	Inc(name string, labels map[string]string)
+	Gauge(name string, value float64, labels map[string]string)
 	Observe(name string, value float64, labels map[string]string)
 	Since(name string, start time.Time, labels map[string]string)
 	Render(w io.Writer)
@@ -47,6 +48,7 @@ type noopMetrics struct{}
 func NewNoopMetrics() Metrics { return noopMetrics{} }
 
 func (noopMetrics) Inc(string, map[string]string)              {}
+func (noopMetrics) Gauge(string, float64, map[string]string)   {}
 func (noopMetrics) Observe(string, float64, map[string]string) {}
 func (noopMetrics) Since(string, time.Time, map[string]string) {}
 func (noopMetrics) Render(io.Writer)                           {}
