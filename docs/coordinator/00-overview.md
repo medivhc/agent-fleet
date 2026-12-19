@@ -1,8 +1,8 @@
 # agent-fleet 协调者总览
 阶段0：W-01 设计（节点注册/任务模型/路由策略）→W-02 骨架。
-阶段1：W-10 节点注册与心跳（nexus .internal 发现）；W-11 任务模型与路由（能力标签/负载）；W-12 结果汇聚与重试；W-13 会话迁移/续跑；W-14 与 platoon 互通（复用验收链）；W-15 e2e；W-16 控制面安全与审计；W-17 可观测性与健康检查；W-18 自动逻辑迁移与迁移运维可见性；W-19 派发器 SSE 流式订阅与对账补齐；W-20 运行时配置接线（dispatcher SSE/自动迁移/platoon 执行器）；W-21 混合执行器与 platoon 虚拟节点路由。
+阶段1：W-10 节点注册与心跳（nexus .internal 发现）；W-11 任务模型与路由（能力标签/负载）；W-12 结果汇聚与重试；W-13 会话迁移/续跑；W-14 与 platoon 互通（复用验收链）；W-15 e2e；W-16 控制面安全与审计；W-17 可观测性与健康检查；W-18 自动逻辑迁移与迁移运维可见性；W-19 派发器 SSE 流式订阅与对账补齐；W-20 运行时配置接线（dispatcher SSE/自动迁移/platoon 执行器）；W-21 混合执行器与 platoon 虚拟节点路由；W-22 多 platoon 上游与虚拟节点池路由。
 D1：仅编排不执行（执行归 agent-runtime）；D2：nexus 网内通信优先；D3：MVP 单协调者 + SQLite（不做多协调者共识/HA）。
-进度：W-01/W-02/W-10/W-11/W-12/W-13/W-14/W-15/W-16/W-17/W-18/W-19/W-20/W-21 已实现。
+进度：W-01/W-02/W-10/W-11/W-12/W-13/W-14/W-15/W-16/W-17/W-18/W-19/W-20/W-21/W-22 已实现。
 W-13 已交付逻辑会话迁移、`session_migrations` 仓储与人工 handoff API（自动触发由 W-18 补齐）。
 W-14 已实现：platoon 适配器（提交/轮询退避/取消与 `cancel_unsupported`/状态与结果映射，验收链留在 platoon 内）、`source=platoon` 创建任务与 platoon 精简轮询视图（不暴露 attempt/节点细节）；实现说明见 `docs/coordinator/14-platoon.md`。
 W-15 已实现：真实 runtime HTTP 派发/对账（`internal/scheduler`）、`ClaimTask` 原子路由事务、`coordinator.lock` 跨平台进程锁（`internal/coordlock`：Unix `flock` / Windows `LockFileEx`）、`agentruntime` 完整端点（turn/turns/events/complete/usage）、coord 自动装配调度器与取消/重试接线、多节点故障/并发幂等/取消/崩溃恢复/父子汇聚/platoon e2e（`internal/e2e`），以及跨平台 CI 矩阵与 `docs/PLATFORMS.md`；实现说明见 `docs/coordinator/15-e2e.md`。
@@ -12,3 +12,4 @@ W-18 已实现：调度/对账链路自动逻辑迁移（节点 offline/quaranti
 W-19 已实现：dispatcher 接入 agent-runtime SSE 事件流（`turn.started`/`message.delta`/`tool.*`/`turn.finished`，`message.delta` 节流写 `task.progress`）、`Last-Event-ID` 断线重连、SSE 静默重连、`X-SSE-Replay-Truncated` 时经 `GET /messages` 补齐、定期 `GetTurn` 兜底与无 SSE 时自动降级轮询；fake runtime 支持事件历史/断流/暂停/不支持注入；`TestE2EAutoMigrationIgnoresOldNodeRecovery` 截止放宽至可配置 5s 并提供失败诊断；实现说明见 `docs/coordinator/19-sse-streaming.md`。
 W-20 已实现：`dispatcher`（mode、`poll_interval`、`sse_silence_timeout`、`fallback_poll_interval`、`progress_throttle`）、`auto_migration`（`backoff`、`max_failures`）与 `platoon`（`endpoint`/`token_file`/`default_to`/`http_timeout`/`poll` 退避）配置及校验/环境变量覆盖；`coord` 按配置装配 HTTPDispatcher 或 `platoon.Dispatcher`（提交/轮询/落库/终态上报/`cancel_unsupported` 标记/超时/崩溃对账），`doctor` 输出并检查配置；实现说明见 `docs/coordinator/20-runtime-config.md`。
 W-21 已实现：`dispatcher.mode=hybrid` 混合执行器与 `platoon.node` 虚拟节点（默认能力/标签 `executor=platoon`）；虚拟节点以 `platoon://virtual` 注册为 healthy 且由探针跳过；`scheduler.NodeDispatcher` 按路由节点/attempt 所属节点在 `HTTPDispatcher` 与 `platoon.Dispatcher` 之间选择（含重启对账与取消），自动逻辑迁移不选择/不迁出虚拟节点；`doctor` 输出 hybrid 虚拟节点摘要；实现说明见 `docs/coordinator/21-hybrid-platoon-routing.md`。
+W-22 已实现：hybrid 模式 `platoon.upstreams[]` 多 platoon 上游；每个 upstream 独立配置 endpoint/token_file/default_to/http_timeout/poll/node（缺失传输字段继承顶层，仅 hybrid 允许），每个 upstream 注册独立虚拟节点与独立 `platoon.Dispatcher`，`NodeDispatcher` 按 node_id 路由/对账/取消；`EffectivePlatoonUpstreams` 统一继承与校验（node id 唯一、不与静态节点冲突、endpoint/timeout/poll/容量/权重校验）；`doctor` 逐个输出 upstream 摘要并检查 token 文件；实现说明见 `docs/coordinator/22-multi-platoon-upstreams.md`。

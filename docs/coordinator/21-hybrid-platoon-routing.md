@@ -62,7 +62,8 @@ W-20 的 `dispatcher.mode=platoon` 是全局单执行器模式：所有任务都
 - `hybrid` 与 `platoon` 一样要求 `platoon.endpoint` 为带 host 的 `http(s)` URL；
 - `platoon.node.id` 默认 `platoon`，不得为空且不能与 `nodes[].id` 冲突；
 - `platoon.node.max_concurrent > 0`、`platoon.node.weight > 0`；缺省能力/标签为
-  `executor=platoon`，配置中给出 `capabilities`/`labels` 时整体覆盖默认 map；
+  `executor=platoon`，配置中给出 `capabilities`/`labels` 时在默认 map 上合并并覆盖
+  同名键；
 - 任务通过 `capabilities.required` 选择执行面，例如
   `{"executor":"platoon"}` 只匹配虚拟节点，
   `{"executor":"agent-runtime"}` 只匹配声明了该能力的 runtime 节点；
@@ -130,6 +131,6 @@ NodeDispatcher{
 
 - 物理迁移（workspace/runtime session export/import）仍为 V2；
 - 真机 Termux 回归仍需 Android 设备或 self-hosted runner；
-- 虚拟 platoon 节点目前是单节点（`platoon.node`），多 platoon 上游/多租户路由
-  可在后续工作项扩展；
+- 多 platoon 上游/多租户路由已由 W-22 补齐（`platoon.upstreams[]`），见
+  [`22-multi-platoon-upstreams.md`](22-multi-platoon-upstreams.md)；
 - Prometheus histogram 目前仍为观测值聚合（见 W-17 说明）。

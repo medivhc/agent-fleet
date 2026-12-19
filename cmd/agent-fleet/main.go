@@ -369,21 +369,55 @@ func runDoctor(args []string) error {
 		cfg.Dispatcher.FallbackPollInterval.Std(), cfg.Dispatcher.ProgressThrottle.Std())
 	fmt.Printf("auto_migration: backoff=%s max_failures=%d\n",
 		cfg.AutoMigration.Backoff.Std(), cfg.AutoMigration.MaxFailures)
+	var hybridUpstreams []config.PlatoonUpstreamConfig
+	if cfg.Dispatcher.Mode == "hybrid" {
+		hybridUpstreams = cfg.EffectivePlatoonUpstreams()
+	}
 	if cfg.Platoon.Endpoint != "" || cfg.Dispatcher.Mode == "platoon" || cfg.Dispatcher.Mode == "hybrid" {
 		fmt.Printf("platoon: endpoint=%s default_to=%s token=%t\n",
 			cfg.Platoon.Endpoint, cfg.Platoon.DefaultTo, cfg.Platoon.TokenFile != "")
 	}
 	if cfg.Dispatcher.Mode == "hybrid" {
-		fmt.Printf("platoon.node: id=%s max_concurrent=%d weight=%.2f capabilities=%v labels=%v\n",
-			cfg.Platoon.Node.ID, cfg.Platoon.Node.MaxConcurrent, cfg.Platoon.Node.Weight,
-			cfg.Platoon.Node.Capabilities, cfg.Platoon.Node.Labels)
+		if len(cfg.Platoon.Upstreams) == 0 {
+			fmt.Printf("platoon.node: id=%s max_concurrent=%d weight=%.2f capabilities=%v labels=%v\n",
+				cfg.Platoon.Node.ID, cfg.Platoon.Node.MaxConcurrent, cfg.Platoon.Node.Weight,
+				cfg.Platoon.Node.Capabilities, cfg.Platoon.Node.Labels)
+		} else {
+			for i, up := range hybridUpstreams {
+				fmt.Printf("platoon.upstream[%d]: id=%s endpoint=%s default_to=%s token=%t max_concurrent=%d weight=%.2f capabilities=%v labels=%v\n",
+					i, up.Node.ID, up.Endpoint, up.DefaultTo, up.TokenFile != "",
+					up.Node.MaxConcurrent, up.Node.Weight, up.Node.Capabilities, up.Node.Labels)
+			}
+		}
 	}
 
 	failures := 0
-	if (cfg.Dispatcher.Mode == "platoon" || cfg.Dispatcher.Mode == "hybrid") && cfg.Platoon.TokenFile != "" {
-		if _, err := os.Stat(cfg.Platoon.TokenFile); err != nil {
-			fmt.Printf("platoon: token_file: %v\n", err)
-			failures++
+	switch cfg.Dispatcher.Mode {
+	case "platoon":
+		if cfg.Platoon.TokenFile != "" {
+			if _, err := os.Stat(cfg.Platoon.TokenFile); err != nil {
+				fmt.Printf("platoon: token_file: %v\n", err)
+				failures++
+			}
+		}
+	case "hybrid":
+		if len(cfg.Platoon.Upstreams) == 0 {
+			if cfg.Platoon.TokenFile != "" {
+				if _, err := os.Stat(cfg.Platoon.TokenFile); err != nil {
+					fmt.Printf("platoon: token_file: %v\n", err)
+					failures++
+				}
+			}
+		} else {
+			for _, up := range hybridUpstreams {
+				if up.TokenFile == "" {
+					continue
+				}
+				if _, err := os.Stat(up.TokenFile); err != nil {
+					fmt.Printf("platoon upstream %s: token_file: %v\n", up.Node.ID, err)
+					failures++
+				}
+			}
 		}
 	}
 	for _, n := range cfg.Nodes {
@@ -473,7 +507,13 @@ func ensureDataDir(dir string) error {
 // nodeSpecs converts the static config list into the discovery shape. TokenRef
 // is the node id, never the token value or a filesystem path (§3.1).
 func nodeSpecs(cfg config.Config) []discovery.Spec {
-	out := make([]discovery.Spec, 0, len(cfg.Nodes)+1)
+	capacity := len(cfg.Nodes)
+	var upstreams []config.PlatoonUpstreamConfig
+	if cfg.Dispatcher.Mode == "hybrid" {
+		upstreams = cfg.EffectivePlatoonUpstreams()
+		capacity += len(upstreams)
+	}
+	out := make([]discovery.Spec, 0, capacity)
 	for _, n := range cfg.Nodes {
 		out = append(out, discovery.Spec{
 			ID:            n.ID,
@@ -485,8 +525,8 @@ func nodeSpecs(cfg config.Config) []discovery.Spec {
 			Weight:        n.Weight,
 		})
 	}
-	if cfg.Dispatcher.Mode == "hybrid" {
-		pn := cfg.Platoon.Node
+	for _, up := range upstreams {
+		pn := up.Node
 		out = append(out, discovery.Spec{
 			ID:            pn.ID,
 			Endpoint:      domain.PlatoonVirtualEndpoint,
@@ -539,13 +579,22 @@ func buildDispatcher(cfg config.Config, db store.Store, resSvc *results.Service,
 	}
 	httpDisp := buildHTTPDispatcher(cfg, db, resSvc, rtFactory, log)
 	if cfg.Dispatcher.Mode == "hybrid" {
-		platoonDisp, err := buildPlatoonDispatcher(cfg, db, resSvc, log)
-		if err != nil {
-			return nil, err
+		overrides := make(map[domain.NodeID]scheduler.Dispatcher)
+		for _, up := range cfg.EffectivePlatoonUpstreams() {
+			id := domain.NodeID(up.Node.ID)
+			if id == "" {
+				return nil, fmt.Errorf("platoon upstream node id must not be empty")
+			}
+			if _, exists := overrides[id]; exists {
+				return nil, fmt.Errorf("platoon upstream node %q is duplicated", id)
+			}
+			platoonDisp, err := buildPlatoonDispatcherFor(up, db, resSvc, log)
+			if err != nil {
+				return nil, fmt.Errorf("platoon upstream %s: %w", id, err)
+			}
+			overrides[id] = platoonDisp
 		}
-		return scheduler.NewNodeDispatcher(httpDisp, map[domain.NodeID]scheduler.Dispatcher{
-			domain.NodeID(cfg.Platoon.Node.ID): platoonDisp,
-		}), nil
+		return scheduler.NewNodeDispatcher(httpDisp, overrides), nil
 	}
 	return httpDisp, nil
 }
@@ -566,26 +615,37 @@ func buildHTTPDispatcher(cfg config.Config, db store.Store, resSvc *results.Serv
 }
 
 func buildPlatoonDispatcher(cfg config.Config, db store.Store, resSvc *results.Service, log *slog.Logger) (*platoon.Dispatcher, error) {
-	token := readToken(cfg.Platoon.TokenFile)
-	if cfg.Platoon.TokenFile != "" && token == "" {
-		log.Warn("platoon token file unreadable or empty", "file", cfg.Platoon.TokenFile)
+	return buildPlatoonDispatcherFor(config.PlatoonUpstreamConfig{
+		Node:        cfg.Platoon.Node,
+		Endpoint:    cfg.Platoon.Endpoint,
+		TokenFile:   cfg.Platoon.TokenFile,
+		DefaultTo:   cfg.Platoon.DefaultTo,
+		HTTPTimeout: cfg.Platoon.HTTPTimeout,
+		Poll:        cfg.Platoon.Poll,
+	}, db, resSvc, log)
+}
+
+func buildPlatoonDispatcherFor(up config.PlatoonUpstreamConfig, db store.Store, resSvc *results.Service, log *slog.Logger) (*platoon.Dispatcher, error) {
+	token := readToken(up.TokenFile)
+	if up.TokenFile != "" && token == "" {
+		log.Warn("platoon token file unreadable or empty", "node", up.Node.ID, "file", up.TokenFile)
 	}
 	client, err := platoon.New(platoon.Options{
-		BaseURL:    cfg.Platoon.Endpoint,
+		BaseURL:    up.Endpoint,
 		Token:      token,
-		HTTPClient: &http.Client{Timeout: cfg.Platoon.HTTPTimeout.Std()},
+		HTTPClient: &http.Client{Timeout: up.HTTPTimeout.Std()},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("platoon client: %w", err)
 	}
 	adapter := platoon.NewAdapter(client, platoon.AdapterOptions{
-		DefaultTo: cfg.Platoon.DefaultTo,
+		DefaultTo: up.DefaultTo,
 		Clock:     clock.System{},
 		Poll: platoon.PollOptions{
-			InitialDelay: cfg.Platoon.Poll.InitialDelay.Std(),
-			MaxDelay:     cfg.Platoon.Poll.MaxDelay.Std(),
-			Multiplier:   cfg.Platoon.Poll.Multiplier,
-			Jitter:       cfg.Platoon.Poll.Jitter,
+			InitialDelay: up.Poll.InitialDelay.Std(),
+			MaxDelay:     up.Poll.MaxDelay.Std(),
+			Multiplier:   up.Poll.Multiplier,
+			Jitter:       up.Poll.Jitter,
 		},
 	})
 	return platoon.NewDispatcher(adapter, platoon.DispatcherOptions{

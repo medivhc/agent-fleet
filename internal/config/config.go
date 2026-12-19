@@ -97,6 +97,42 @@ type PlatoonConfig struct {
 	HTTPTimeout Duration          `json:"http_timeout"`
 	Poll        PlatoonPollConfig `json:"poll"`
 	Node        PlatoonNodeConfig `json:"node"`
+	// Upstreams configures multiple platoon pools in hybrid mode. Each entry
+	// gets its own virtual fleet node and executor client; omitted transport
+	// fields inherit the top-level platoon endpoint/token/default_to/timeout/poll.
+	Upstreams []PlatoonUpstreamConfig `json:"upstreams"`
+}
+
+// PlatoonUpstreamConfig is one platoon upstream with its virtual fleet node.
+type PlatoonUpstreamConfig struct {
+	Node        PlatoonNodeConfig `json:"node"`
+	Endpoint    string            `json:"endpoint"`
+	TokenFile   string            `json:"token_file"`
+	DefaultTo   string            `json:"default_to"`
+	HTTPTimeout Duration          `json:"http_timeout"`
+	Poll        PlatoonPollConfig `json:"poll"`
+
+	httpTimeoutSet bool
+	pollSet        bool
+}
+
+// UnmarshalJSON remembers whether timeout/poll keys were explicitly present so
+// omitted values inherit the top-level platoon block while an explicit zero or
+// incomplete poll override fails validation instead of silently inheriting.
+func (u *PlatoonUpstreamConfig) UnmarshalJSON(b []byte) error {
+	type plain PlatoonUpstreamConfig
+	var next plain
+	if err := json.Unmarshal(b, &next); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	*u = PlatoonUpstreamConfig(next)
+	_, u.httpTimeoutSet = keys["http_timeout"]
+	_, u.pollSet = keys["poll"]
+	return nil
 }
 
 // PlatoonNodeConfig describes the virtual fleet node registered in hybrid mode.
@@ -108,6 +144,28 @@ type PlatoonNodeConfig struct {
 	Labels        map[string]string `json:"labels"`
 	MaxConcurrent int               `json:"max_concurrent"`
 	Weight        float64           `json:"weight"`
+}
+
+func defaultPlatoonNode() PlatoonNodeConfig {
+	return PlatoonNodeConfig{
+		ID:            "platoon",
+		Capabilities:  map[string]string{"executor": "platoon"},
+		Labels:        map[string]string{"executor": "platoon"},
+		MaxConcurrent: 4,
+		Weight:        1,
+	}
+}
+
+// UnmarshalJSON keeps per-node defaults for every upstream entry while still
+// allowing an explicit zero/empty value to fail validation.
+func (n *PlatoonNodeConfig) UnmarshalJSON(b []byte) error {
+	type plain PlatoonNodeConfig
+	next := defaultPlatoonNode()
+	if err := json.Unmarshal(b, (*plain)(&next)); err != nil {
+		return err
+	}
+	*n = next
+	return nil
 }
 
 // PlatoonPollConfig controls GET /tasks/{id} backoff while fleet waits for
@@ -206,13 +264,7 @@ func Default() Config {
 				Multiplier:   2,
 				Jitter:       0.2,
 			},
-			Node: PlatoonNodeConfig{
-				ID:            "platoon",
-				Capabilities:  map[string]string{"executor": "platoon"},
-				Labels:        map[string]string{"executor": "platoon"},
-				MaxConcurrent: 4,
-				Weight:        1,
-			},
+			Node: defaultPlatoonNode(),
 		},
 	}
 }
@@ -297,6 +349,13 @@ func (c *Config) normalize() error {
 	c.Platoon.Endpoint = strings.TrimSpace(c.Platoon.Endpoint)
 	c.Platoon.DefaultTo = strings.TrimSpace(c.Platoon.DefaultTo)
 	c.Platoon.Node.ID = strings.TrimSpace(c.Platoon.Node.ID)
+	for i := range c.Platoon.Upstreams {
+		up := c.effectivePlatoonUpstream(c.Platoon.Upstreams[i])
+		if up.TokenFile, err = expandHome(up.TokenFile); err != nil {
+			return err
+		}
+		c.Platoon.Upstreams[i] = up
+	}
 	for i := range c.Nodes {
 		if c.Nodes[i].TokenFile, err = expandHome(c.Nodes[i].TokenFile); err != nil {
 			return err
@@ -326,6 +385,57 @@ func expandHome(p string) (string, error) {
 		return filepath.Join(home, p[2:]), nil
 	}
 	return "", fmt.Errorf("config: unsupported home expansion %q", p)
+}
+
+func isZeroPoll(p PlatoonPollConfig) bool {
+	return p.InitialDelay == 0 && p.MaxDelay == 0 && p.Multiplier == 0 && p.Jitter == 0
+}
+
+// effectivePlatoonUpstream fills omitted transport fields from the top-level
+// platoon block. The method is used by both normalize and read-only callers so
+// inherited values are validated and wired identically.
+func (c Config) effectivePlatoonUpstream(raw PlatoonUpstreamConfig) PlatoonUpstreamConfig {
+	up := raw
+	up.Endpoint = strings.TrimSpace(up.Endpoint)
+	if up.Endpoint == "" {
+		up.Endpoint = strings.TrimSpace(c.Platoon.Endpoint)
+	}
+	up.DefaultTo = strings.TrimSpace(up.DefaultTo)
+	if up.DefaultTo == "" {
+		up.DefaultTo = strings.TrimSpace(c.Platoon.DefaultTo)
+	}
+	if up.TokenFile == "" {
+		up.TokenFile = c.Platoon.TokenFile
+	}
+	if up.HTTPTimeout == 0 && !up.httpTimeoutSet {
+		up.HTTPTimeout = c.Platoon.HTTPTimeout
+	}
+	if isZeroPoll(up.Poll) && !up.pollSet {
+		up.Poll = c.Platoon.Poll
+	}
+	up.Node.ID = strings.TrimSpace(up.Node.ID)
+	return up
+}
+
+// EffectivePlatoonUpstreams returns the configured upstreams, or the legacy
+// single upstream synthesized from the top-level platoon fields. Missing
+// transport fields on an upstream inherit the top-level values.
+func (c Config) EffectivePlatoonUpstreams() []PlatoonUpstreamConfig {
+	if len(c.Platoon.Upstreams) == 0 {
+		return []PlatoonUpstreamConfig{{
+			Node:        c.Platoon.Node,
+			Endpoint:    c.Platoon.Endpoint,
+			TokenFile:   c.Platoon.TokenFile,
+			DefaultTo:   c.Platoon.DefaultTo,
+			HTTPTimeout: c.Platoon.HTTPTimeout,
+			Poll:        c.Platoon.Poll,
+		}}
+	}
+	out := make([]PlatoonUpstreamConfig, len(c.Platoon.Upstreams))
+	for i, raw := range c.Platoon.Upstreams {
+		out[i] = c.effectivePlatoonUpstream(raw)
+	}
+	return out
 }
 
 // Validate checks structural invariants. It does not touch the filesystem
@@ -432,15 +542,20 @@ func (c Config) Validate() error {
 	if c.Platoon.Poll.Jitter < 0 || c.Platoon.Poll.Jitter > 1 {
 		add("platoon.poll.jitter must be within [0,1]")
 	}
-	if c.Platoon.Endpoint != "" {
-		u, err := url.Parse(c.Platoon.Endpoint)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	validHTTPURL := func(raw string) bool {
+		u, err := url.Parse(raw)
+		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	}
+	endpoint := strings.TrimSpace(c.Platoon.Endpoint)
+	if endpoint != "" {
+		if !validHTTPURL(endpoint) {
 			add("platoon.endpoint %q must be an http(s) URL with a host", c.Platoon.Endpoint)
 		}
-	} else if c.Dispatcher.Mode == "platoon" || c.Dispatcher.Mode == "hybrid" {
+	} else if c.Dispatcher.Mode == "platoon" || (c.Dispatcher.Mode == "hybrid" && len(c.Platoon.Upstreams) == 0) {
 		add("dispatcher.mode=%s requires platoon.endpoint", c.Dispatcher.Mode)
 	}
-	if strings.TrimSpace(c.Platoon.Node.ID) == "" {
+	topNodeID := strings.TrimSpace(c.Platoon.Node.ID)
+	if topNodeID == "" {
 		add("platoon.node.id must not be empty")
 	}
 	if c.Platoon.Node.MaxConcurrent <= 0 {
@@ -448,6 +563,57 @@ func (c Config) Validate() error {
 	}
 	if c.Platoon.Node.Weight <= 0 {
 		add("platoon.node.weight must be > 0")
+	}
+
+	virtualIDs := make(map[string]bool, len(c.Platoon.Upstreams)+1)
+	if topNodeID != "" {
+		virtualIDs[topNodeID] = true
+	}
+	if len(c.Platoon.Upstreams) > 0 {
+		if c.Dispatcher.Mode != "hybrid" {
+			add("platoon.upstreams requires dispatcher.mode=hybrid")
+		}
+		seenUpstreams := make(map[string]bool, len(c.Platoon.Upstreams))
+		for i, raw := range c.Platoon.Upstreams {
+			where := fmt.Sprintf("platoon.upstreams[%d]", i)
+			up := c.effectivePlatoonUpstream(raw)
+			id := up.Node.ID
+			if id == "" {
+				add("%s.node.id must not be empty", where)
+			} else {
+				if seenUpstreams[id] {
+					add("%s.node.id %q is duplicated", where, id)
+				}
+				seenUpstreams[id] = true
+				virtualIDs[id] = true
+			}
+			if up.Node.MaxConcurrent <= 0 {
+				add("%s.node.max_concurrent must be > 0", where)
+			}
+			if up.Node.Weight <= 0 {
+				add("%s.node.weight must be > 0", where)
+			}
+			if up.Endpoint == "" {
+				add("%s.endpoint must not be empty (or set platoon.endpoint)", where)
+			} else if !validHTTPURL(up.Endpoint) {
+				add("%s.endpoint %q must be an http(s) URL with a host", where, up.Endpoint)
+			}
+			if up.HTTPTimeout.Std() <= 0 {
+				add("%s.http_timeout must be > 0", where)
+			}
+			if up.Poll.InitialDelay.Std() <= 0 {
+				add("%s.poll.initial_delay must be > 0", where)
+			}
+			if up.Poll.MaxDelay.Std() < up.Poll.InitialDelay.Std() {
+				add("%s.poll.max_delay must be >= %s.poll.initial_delay", where, where)
+			}
+			if up.Poll.Multiplier < 1 {
+				add("%s.poll.multiplier must be >= 1", where)
+			}
+			if up.Poll.Jitter < 0 || up.Poll.Jitter > 1 {
+				add("%s.poll.jitter must be within [0,1]", where)
+			}
+		}
 	}
 
 	seen := make(map[string]bool, len(c.Nodes))
@@ -459,8 +625,8 @@ func (c Config) Validate() error {
 			add("%s.id %q is duplicated", where, n.ID)
 		}
 		seen[n.ID] = true
-		if c.Platoon.Node.ID != "" && n.ID == c.Platoon.Node.ID {
-			add("%s.id %q conflicts with platoon.node.id", where, n.ID)
+		if virtualIDs[n.ID] {
+			add("%s.id %q conflicts with a platoon node id", where, n.ID)
 		}
 		if n.MaxConcurrent <= 0 {
 			add("%s.max_concurrent must be > 0", where)

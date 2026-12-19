@@ -177,6 +177,117 @@ func TestHybridModeAndPlatoonNodeDefaults(t *testing.T) {
 		cfg.Platoon.Node.Capabilities["executor"] != "platoon" {
 		t.Fatalf("hybrid config = mode %s node %+v", cfg.Dispatcher.Mode, cfg.Platoon.Node)
 	}
+	ups := cfg.EffectivePlatoonUpstreams()
+	if len(ups) != 1 || ups[0].Node.ID != "platoon" || ups[0].Endpoint != cfg.Platoon.Endpoint {
+		t.Fatalf("single-upstream synthesis = %+v", ups)
+	}
+}
+
+func TestHybridModeMultipleUpstreams(t *testing.T) {
+	path := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7421",
+		"data_dir": "`+t.TempDir()+`",
+		"dispatcher": {"mode": "hybrid"},
+		"platoon": {
+			"endpoint": "http://platoon-default.internal:7430",
+			"token_file": "~/.agent-fleet/tokens/platoon.token",
+			"default_to": "agent-default",
+			"http_timeout": "8s",
+			"poll": {"initial_delay": "100ms", "max_delay": "2s", "multiplier": 2, "jitter": 0.1},
+			"upstreams": [
+				{
+					"endpoint": "http://platoon-a.internal:7430",
+					"token_file": "~/a.token",
+					"default_to": "agent-a",
+					"http_timeout": "3s",
+					"poll": {"initial_delay": "20ms", "max_delay": "400ms", "multiplier": 3, "jitter": 0.25},
+					"node": {
+						"id": "platoon-a",
+						"capabilities": {"executor": "platoon", "pool": "alpha"},
+						"labels": {"zone": "lan"},
+						"max_concurrent": 5,
+						"weight": 2
+					}
+				},
+				{
+					"node": {
+						"id": "platoon-b",
+						"capabilities": {"pool": "beta"},
+						"max_concurrent": 2,
+						"weight": 1.5
+					}
+				}
+			]
+		},
+		"nodes": [
+			{"id": "node-a", "endpoint": "http://node-a.internal:7419", "max_concurrent": 2, "weight": 1,
+			 "capabilities": {"executor": "agent-runtime"}}
+		]
+	}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ups := cfg.EffectivePlatoonUpstreams()
+	if len(ups) != 2 {
+		t.Fatalf("effective upstreams = %+v, want 2", ups)
+	}
+	a, b := ups[0], ups[1]
+	if a.Node.ID != "platoon-a" || a.Endpoint != "http://platoon-a.internal:7430" ||
+		a.DefaultTo != "agent-a" || a.HTTPTimeout.Std().String() != "3s" ||
+		a.Poll.InitialDelay.Std().String() != "20ms" || a.Poll.MaxDelay.Std().String() != "400ms" ||
+		a.Poll.Multiplier != 3 || a.Poll.Jitter != 0.25 {
+		t.Fatalf("upstream a transport = %+v", a)
+	}
+	if filepath.Base(a.TokenFile) != "a.token" || !filepath.IsAbs(a.TokenFile) {
+		t.Fatalf("upstream a token_file = %q", a.TokenFile)
+	}
+	if a.Node.MaxConcurrent != 5 || a.Node.Weight != 2 ||
+		a.Node.Capabilities["pool"] != "alpha" || a.Node.Labels["zone"] != "lan" {
+		t.Fatalf("upstream a node = %+v", a.Node)
+	}
+
+	if b.Node.ID != "platoon-b" || b.Endpoint != "http://platoon-default.internal:7430" ||
+		b.DefaultTo != "agent-default" || b.HTTPTimeout.Std().String() != "8s" ||
+		b.Poll.InitialDelay.Std().String() != "100ms" || b.Poll.MaxDelay.Std().String() != "2s" ||
+		b.Poll.Multiplier != 2 || b.Poll.Jitter != 0.1 {
+		t.Fatalf("upstream b inherited transport = %+v", b)
+	}
+	if filepath.Base(b.TokenFile) != "platoon.token" || !filepath.IsAbs(b.TokenFile) {
+		t.Fatalf("upstream b token_file = %q", b.TokenFile)
+	}
+	if b.Node.MaxConcurrent != 2 || b.Node.Weight != 1.5 ||
+		b.Node.Capabilities["executor"] != "platoon" || b.Node.Capabilities["pool"] != "beta" ||
+		b.Node.Labels["executor"] != "platoon" {
+		t.Fatalf("upstream b node = %+v", b.Node)
+	}
+}
+
+func TestHybridUpstreamsCanSupplyAllEndpoints(t *testing.T) {
+	cfg := Default()
+	cfg.Dispatcher.Mode = "hybrid"
+	cfg.Platoon.Endpoint = ""
+	nodeA := defaultPlatoonNode()
+	nodeA.ID = "platoon-a"
+	nodeA.Capabilities = map[string]string{"executor": "platoon", "pool": "alpha"}
+	nodeB := defaultPlatoonNode()
+	nodeB.ID = "platoon-b"
+	nodeB.Capabilities = map[string]string{"executor": "platoon", "pool": "beta"}
+	cfg.Platoon.Upstreams = []PlatoonUpstreamConfig{
+		{Node: nodeA, Endpoint: "http://platoon-a.internal:7430"},
+		{Node: nodeB, Endpoint: "http://platoon-b.internal:7430"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("hybrid with per-upstream endpoints: %v", err)
+	}
+	ups := cfg.EffectivePlatoonUpstreams()
+	if len(ups) != 2 || ups[0].Endpoint != "http://platoon-a.internal:7430" ||
+		ups[1].Endpoint != "http://platoon-b.internal:7430" ||
+		ups[0].HTTPTimeout.Std().String() != "10s" ||
+		ups[0].Poll.InitialDelay.Std().String() != "250ms" {
+		t.Fatalf("effective upstreams = %+v", ups)
+	}
 }
 
 func TestRuntimeWiringConfigValidation(t *testing.T) {
@@ -195,6 +306,33 @@ func TestRuntimeWiringConfigValidation(t *testing.T) {
 		"bad platoon node weight":     `{` + base + `,"platoon":{"node":{"weight":0}}}`,
 		"platoon node id conflict": `{` + base + `,"platoon":{"node":{"id":"node-a"}},` +
 			`"nodes":[{"id":"node-a","endpoint":"http://node-a.internal:7419","max_concurrent":2,"weight":1}]}`,
+		"upstreams outside hybrid": `{` + base + `,"platoon":{"endpoint":"http://platoon.internal:7430",` +
+			`"upstreams":[{"endpoint":"http://p.internal:7430","node":{"id":"platoon-a"}}]}}`,
+		"duplicate upstream node ids": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[` +
+			`{"node":{"id":"platoon-a"}},{"node":{"id":"platoon-a"}}]}}`,
+		"upstream node id conflicts static": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[{"node":{"id":"node-a"}}]},` +
+			`"nodes":[{"id":"node-a","endpoint":"http://node-a.internal:7419","max_concurrent":2,"weight":1}]}`,
+		"empty upstream node id": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[{"node":{"id":""}}]}}`,
+		"upstream missing endpoint": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"upstreams":[{"node":{"id":"platoon-a"}}]}}`,
+		"bad upstream endpoint": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[` +
+			`{"endpoint":"ftp://bad","node":{"id":"platoon-a"}}]}}`,
+		"bad upstream timeout": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[` +
+			`{"http_timeout":"0s","node":{"id":"platoon-a"}}]}}`,
+		"bad upstream poll": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[` +
+			`{"poll":{"initial_delay":"10s","max_delay":"1s","multiplier":0.5,"jitter":2},"node":{"id":"platoon-a"}}]}}`,
+		"bad upstream capacity": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[` +
+			`{"node":{"id":"platoon-a","max_concurrent":0}}]}}`,
+		"bad upstream weight": `{` + base + `,"dispatcher":{"mode":"hybrid"},` +
+			`"platoon":{"endpoint":"http://platoon.internal:7430","upstreams":[` +
+			`{"node":{"id":"platoon-a","weight":0}}]}}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
