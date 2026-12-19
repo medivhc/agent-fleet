@@ -21,9 +21,13 @@ import (
 )
 
 const (
-	resultSummaryLimit = 64 << 10
-	messagePageSize    = 200
-	defaultTurnTimeout = 30 * time.Minute
+	resultSummaryLimit          = 64 << 10
+	messagePageSize             = 200
+	defaultTurnTimeout          = 30 * time.Minute
+	defaultSSESilenceTimeout    = 90 * time.Second
+	defaultFallbackPollInterval = 15 * time.Second
+	defaultProgressThrottle     = time.Second
+	progressTextLimit           = 512
 )
 
 // DispatcherDeps are the collaborators of the concrete agent-runtime
@@ -35,8 +39,14 @@ type DispatcherDeps struct {
 	Clock        domain.Clock
 	IDs          domain.IDGenerator
 	PollInterval time.Duration
-	Logger       *slog.Logger
-	Metrics      obs.Metrics
+	// SSESilenceTimeout reconnects an idle SSE stream without failing the
+	// attempt; FallbackPollInterval is the periodic GetTurn safety check while
+	// SSE is healthy; ProgressThrottle bounds message.delta task.progress writes.
+	SSESilenceTimeout    time.Duration
+	FallbackPollInterval time.Duration
+	ProgressThrottle     time.Duration
+	Logger               *slog.Logger
+	Metrics              obs.Metrics
 }
 
 // HTTPDispatcher drives one attempt through the agent-runtime HTTP/SSE
@@ -44,14 +54,17 @@ type DispatcherDeps struct {
 // Idempotency-Key, reconcile the turn, extract the final assistant message and
 // report the outcome through the results service.
 type HTTPDispatcher struct {
-	store        store.Store
-	results      *results.Service
-	runtime      runtime.RuntimeFactory
-	clock        domain.Clock
-	ids          domain.IDGenerator
-	pollInterval time.Duration
-	logger       *slog.Logger
-	metrics      obs.Metrics
+	store                store.Store
+	results              *results.Service
+	runtime              runtime.RuntimeFactory
+	clock                domain.Clock
+	ids                  domain.IDGenerator
+	pollInterval         time.Duration
+	sseSilenceTimeout    time.Duration
+	fallbackPollInterval time.Duration
+	progressThrottle     time.Duration
+	logger               *slog.Logger
+	metrics              obs.Metrics
 }
 
 var _ Dispatcher = (*HTTPDispatcher)(nil)
@@ -65,18 +78,30 @@ func NewHTTPDispatcher(deps DispatcherDeps) *HTTPDispatcher {
 	if deps.PollInterval <= 0 {
 		deps.PollInterval = 50 * time.Millisecond
 	}
+	if deps.SSESilenceTimeout <= 0 {
+		deps.SSESilenceTimeout = defaultSSESilenceTimeout
+	}
+	if deps.FallbackPollInterval <= 0 {
+		deps.FallbackPollInterval = defaultFallbackPollInterval
+	}
+	if deps.ProgressThrottle <= 0 {
+		deps.ProgressThrottle = defaultProgressThrottle
+	}
 	if deps.Logger == nil {
 		deps.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &HTTPDispatcher{
-		store:        deps.Store,
-		results:      deps.Results,
-		runtime:      deps.Runtime,
-		clock:        deps.Clock,
-		ids:          deps.IDs,
-		pollInterval: deps.PollInterval,
-		logger:       deps.Logger,
-		metrics:      deps.Metrics,
+		store:                deps.Store,
+		results:              deps.Results,
+		runtime:              deps.Runtime,
+		clock:                deps.Clock,
+		ids:                  deps.IDs,
+		pollInterval:         deps.PollInterval,
+		sseSilenceTimeout:    deps.SSESilenceTimeout,
+		fallbackPollInterval: deps.FallbackPollInterval,
+		progressThrottle:     deps.ProgressThrottle,
+		logger:               deps.Logger,
+		metrics:              deps.Metrics,
 	}
 }
 
@@ -362,38 +387,362 @@ func (d *HTTPDispatcher) markRunning(ctx context.Context, taskID domain.TaskID, 
 	return domain.Task{}, fmt.Errorf("scheduler.markRunning %s: %w", taskID, domain.ErrConflict)
 }
 
+// streamOutcome tells the outer await loop whether an SSE subscription ended
+// for a reason that needs reconnect/reconcile or because the attempt reached a
+// final outcome.
+type streamOutcome int
+
+const (
+	streamReconnect streamOutcome = iota
+	streamFinished
+)
+
+// await drives a running turn through SSE with reconnect, silence, truncation
+// catch-up and periodic polling fallback (§8.4). If the runtime has no SSE
+// endpoint it degrades to the previous GetTurn polling loop.
 func (d *HTTPDispatcher) await(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient) (domain.Attempt, error) {
+	var (
+		lastEventID int64
+		lastDelta   time.Time
+		sseEnabled  = true
+	)
 	for {
-		if err := ctx.Err(); err != nil {
-			return a, err
+		if done, out, err := d.awaitPrecheck(ctx, t, a, client); done {
+			return out, err
 		}
-		// A user cancel marks the task/attempt terminal in the store. Stop
-		// polling immediately and make sure the runtime also cancels.
-		if cur, err := d.store.GetTask(ctx, a.TaskID); err == nil {
-			if cur.State == domain.TaskCancelled || cur.State == domain.TaskFailed ||
-				cur.State == domain.TaskSucceeded || cur.State == domain.TaskAwaitingHuman {
-				d.cancelSession(client, a.RuntimeSessionID)
-				return a, nil
+		if !sseEnabled {
+			done, out, err := d.pollTurn(ctx, t, a, client)
+			if done {
+				return out, err
 			}
+			if err := sleepContext(ctx, d.pollInterval); err != nil {
+				return a, err
+			}
+			continue
 		}
-		if d.timedOut(t, a, d.clock.Now().UTC()) {
-			d.cancelSession(client, a.RuntimeSessionID)
-			return d.fail(ctx, a, domain.AttemptFailed, "task_timeout", "attempt exceeded task timeout", retryOnTimeout(t))
-		}
-		turn, err := client.GetTurn(ctx, a.RuntimeSessionID, a.RuntimeTurnID)
+
+		streamCtx, cancel := context.WithCancel(ctx)
+		stream, err := d.openEventStream(streamCtx, client, a.RuntimeSessionID, lastEventID)
 		if err != nil {
+			cancel()
 			if ctx.Err() != nil {
 				return a, ctx.Err()
 			}
-			return d.failLookup(ctx, t, a, err)
+			if sseUnsupportedError(err) {
+				sseEnabled = false
+				continue
+			}
+			// A transient stream-open failure must not fail the attempt: reconcile
+			// once with GetTurn, then retry SSE after the poll interval.
+			done, out, perr := d.pollTurn(ctx, t, a, client)
+			if done {
+				return out, perr
+			}
+			if serr := sleepContext(ctx, d.pollInterval); serr != nil {
+				return a, serr
+			}
+			continue
 		}
-		if isTerminalTurn(turn.Status) {
-			return d.settle(ctx, a, client, turn)
+		if stream.ReplayTruncated {
+			d.catchUpAfterTruncation(ctx, a, client)
 		}
-		if err := sleepContext(ctx, d.pollInterval); err != nil {
-			return a, err
+
+		result, out, err := d.consumeEventStream(streamCtx, t, a, client, stream, &lastEventID, &lastDelta)
+		cancel()
+		if result == streamFinished {
+			return out, err
+		}
+		if ctx.Err() != nil {
+			return a, ctx.Err()
+		}
+		// Stream closed or went silent: reconcile through GetTurn before
+		// re-subscribing with Last-Event-ID so a missed terminal event cannot
+		// be lost.
+		done, out, perr := d.pollTurn(ctx, t, a, client)
+		if done {
+			return out, perr
+		}
+		if serr := sleepContext(ctx, d.pollInterval); serr != nil {
+			return a, serr
 		}
 	}
+}
+
+func (d *HTTPDispatcher) awaitPrecheck(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient) (bool, domain.Attempt, error) {
+	if err := ctx.Err(); err != nil {
+		return true, a, err
+	}
+	// A user cancel marks the task/attempt terminal in the store. Stop waiting
+	// immediately and make sure the runtime also cancels.
+	if cur, err := d.store.GetTask(ctx, a.TaskID); err == nil {
+		if cur.State == domain.TaskCancelled || cur.State == domain.TaskFailed ||
+			cur.State == domain.TaskSucceeded || cur.State == domain.TaskAwaitingHuman {
+			d.cancelSession(client, a.RuntimeSessionID)
+			return true, a, nil
+		}
+	}
+	if d.timedOut(t, a, d.clock.Now().UTC()) {
+		d.cancelSession(client, a.RuntimeSessionID)
+		out, err := d.fail(ctx, a, domain.AttemptFailed, "task_timeout", "attempt exceeded task timeout", retryOnTimeout(t))
+		return true, out, err
+	}
+	return false, a, nil
+}
+
+func (d *HTTPDispatcher) pollTurn(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient) (bool, domain.Attempt, error) {
+	turn, err := client.GetTurn(ctx, a.RuntimeSessionID, a.RuntimeTurnID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, a, ctx.Err()
+		}
+		out, ferr := d.failLookup(ctx, t, a, err)
+		return true, out, ferr
+	}
+	if isTerminalTurn(turn.Status) {
+		out, ferr := d.settle(ctx, a, client, turn)
+		return true, out, ferr
+	}
+	if _, err := d.markRunning(ctx, t.ID, a); err != nil {
+		if errors.Is(err, errTaskInactive) {
+			d.cancelSession(client, a.RuntimeSessionID)
+			return true, a, nil
+		}
+		return true, a, err
+	}
+	return false, a, nil
+}
+
+func (d *HTTPDispatcher) openEventStream(ctx context.Context, client runtime.RuntimeClient, sessionID string, afterEventID int64) (runtime.EventStream, error) {
+	if streamer, ok := client.(runtime.EventStreamer); ok {
+		return streamer.StreamEvents(ctx, sessionID, afterEventID)
+	}
+	ch, err := client.Events(ctx, sessionID, afterEventID)
+	if err != nil {
+		return runtime.EventStream{}, err
+	}
+	return runtime.EventStream{Events: ch}, nil
+}
+
+func (d *HTTPDispatcher) consumeEventStream(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient, stream runtime.EventStream, lastEventID *int64, lastDelta *time.Time) (streamOutcome, domain.Attempt, error) {
+	silence := time.NewTimer(d.sseSilenceTimeout)
+	defer silence.Stop()
+	poll := time.NewTimer(d.fallbackPollInterval)
+	defer poll.Stop()
+	stateTicker := time.NewTicker(d.pollInterval)
+	defer stateTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return streamFinished, a, ctx.Err()
+		case <-stateTicker.C:
+			if done, out, err := d.awaitPrecheck(ctx, t, a, client); done {
+				return streamFinished, out, err
+			}
+		case <-silence.C:
+			// §8.4: idle SSE reconnects and reconciles; it never fails the turn.
+			return streamReconnect, a, nil
+		case <-poll.C:
+			if done, out, err := d.awaitPrecheck(ctx, t, a, client); done {
+				return streamFinished, out, err
+			}
+			done, out, err := d.pollTurn(ctx, t, a, client)
+			if done {
+				return streamFinished, out, err
+			}
+			poll.Reset(d.fallbackPollInterval)
+		case ev, ok := <-stream.Events:
+			if !ok {
+				return streamReconnect, a, nil
+			}
+			resetTimer(silence, d.sseSilenceTimeout)
+			if ev.ID > *lastEventID {
+				*lastEventID = ev.ID
+			}
+			done, out, err := d.handleRuntimeEvent(ctx, t, a, client, ev, lastDelta)
+			if done {
+				return streamFinished, out, err
+			}
+		}
+	}
+}
+
+func (d *HTTPDispatcher) handleRuntimeEvent(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient, ev runtime.Event, lastDelta *time.Time) (bool, domain.Attempt, error) {
+	if ctx.Err() != nil {
+		return true, a, ctx.Err()
+	}
+	typ := strings.TrimSpace(ev.Type)
+	data := eventPayloadMap(ev.Data)
+	turnID := dataString(data, "turn_id", "turnId")
+	if turnID != "" && a.RuntimeTurnID != "" && turnID != a.RuntimeTurnID {
+		return false, a, nil
+	}
+	switch {
+	case typ == "turn.finished" || typ == "turn.completed" || typ == "turn.failed" ||
+		typ == "turn.cancelled" || typ == "turn.interrupted":
+		status := dataString(data, "status")
+		if status == "" {
+			switch typ {
+			case "turn.completed":
+				status = "completed"
+			case "turn.failed":
+				status = "failed"
+			case "turn.cancelled":
+				status = "cancelled"
+			case "turn.interrupted":
+				status = "interrupted"
+			}
+		}
+		if status == "" || !isTerminalTurn(status) {
+			// Malformed or non-terminal finish event: reconcile authoritatively.
+			done, out, err := d.pollTurn(ctx, t, a, client)
+			return done, out, err
+		}
+		turn := runtime.Turn{
+			ID:           a.RuntimeTurnID,
+			Status:       status,
+			FinishReason: dataString(data, "finish_reason", "finishReason"),
+			ErrorCode:    firstNonEmpty(dataString(data, "error_code", "errorCode", "code"), nestedDataString(data, "error", "code")),
+			ErrorMessage: firstNonEmpty(dataString(data, "error_message", "errorMessage", "message"), nestedDataString(data, "error", "message")),
+		}
+		out, err := d.settle(ctx, a, client, turn)
+		return true, out, err
+	case typ == "message.delta":
+		text := dataString(data, "text", "delta", "content")
+		if text == "" {
+			return false, a, nil
+		}
+		now := d.clock.Now().UTC()
+		if !lastDelta.IsZero() && now.Sub(*lastDelta) < d.progressThrottle {
+			return false, a, nil
+		}
+		*lastDelta = now
+		preview, _ := truncateUTF8(text, progressTextLimit)
+		d.appendProgress(ctx, a, map[string]any{
+			"kind": "message.delta", "turn_id": a.RuntimeTurnID, "text": preview,
+		})
+	case typ == "tool.started" || typ == "tool.finished":
+		payload := map[string]any{"kind": typ, "turn_id": a.RuntimeTurnID}
+		if tool := dataString(data, "tool", "name", "tool_name"); tool != "" {
+			payload["tool"] = tool
+		}
+		if status := dataString(data, "status"); status != "" {
+			payload["status"] = status
+		}
+		d.appendProgress(ctx, a, payload)
+	case typ == "turn.started":
+		// SubmitTurn already persisted the running transition; no duplicate.
+	}
+	return false, a, nil
+}
+
+func (d *HTTPDispatcher) appendProgress(ctx context.Context, a domain.Attempt, payload map[string]any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	attemptID := a.ID
+	if _, err := d.store.AppendTaskEvent(ctx, domain.TaskEvent{
+		TaskID: a.TaskID, AttemptID: &attemptID, Type: domain.EventTaskProgress,
+		Payload: raw, CreatedAt: d.clock.Now().UTC(),
+	}); err != nil && d.logger != nil && ctx.Err() == nil {
+		d.logger.Debug("append task progress failed",
+			"task_id", a.TaskID, "attempt_id", a.ID, "err", err)
+	}
+}
+
+// catchUpAfterTruncation refreshes progress from the authoritative messages
+// endpoint when the SSE replay window was truncated (§8.4 step 5).
+func (d *HTTPDispatcher) catchUpAfterTruncation(ctx context.Context, a domain.Attempt, client runtime.RuntimeClient) {
+	msgs, err := listAllMessages(ctx, client, a.RuntimeSessionID)
+	if err != nil {
+		if d.logger != nil && ctx.Err() == nil {
+			d.logger.Debug("SSE truncation message catch-up failed",
+				"session_id", a.RuntimeSessionID, "err", err)
+		}
+		return
+	}
+	d.appendProgress(ctx, a, map[string]any{
+		"kind": "messages_catchup", "turn_id": a.RuntimeTurnID,
+		"messages": len(msgs), "reason": "sse_replay_truncated",
+	})
+}
+
+func eventDataMap(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+// eventPayloadMap normalizes the data shapes the agent-runtime SSE protocol
+// permits: a flat event payload, an envelope {"type":...,"data":{...}}, and/or
+// a nested {"turn":{...}} object. Envelope/turn fields fill in payload keys.
+func eventPayloadMap(raw json.RawMessage) map[string]any {
+	data := eventDataMap(raw)
+	if nested, ok := data["data"].(map[string]any); ok {
+		merged := make(map[string]any, len(data)+len(nested))
+		for k, v := range data {
+			if k != "data" {
+				merged[k] = v
+			}
+		}
+		for k, v := range nested {
+			merged[k] = v
+		}
+		data = merged
+	}
+	if nested, ok := data["turn"].(map[string]any); ok {
+		for k, v := range nested {
+			if _, exists := data[k]; !exists {
+				data[k] = v
+			}
+		}
+	}
+	return data
+}
+
+func dataString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func nestedDataString(m map[string]any, parent string, key string) string {
+	nested, ok := m[parent].(map[string]any)
+	if !ok {
+		return ""
+	}
+	return dataString(nested, key)
+}
+
+func sseUnsupportedError(err error) bool {
+	var he *runtime.HTTPError
+	if errors.As(err, &he) {
+		switch he.Status {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return true
+		}
+	}
+	return false
+}
+
+func resetTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
 }
 
 // settledTimeout is wired by await before calling timedOut with the real

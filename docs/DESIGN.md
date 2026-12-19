@@ -1230,6 +1230,8 @@ Idempotency-Key: fleet-tsk_...-attempt-1-turn
 
 **注意：** agent-runtime 的 `turn.finished` 不包含最终文本；必须拉 messages。
 `turn.finished` 的 `status` 是 `completed|failed|cancelled|interrupted`，不是 session 状态。
+**实现：** W-19 已把上述 SSE 主路径接入 `internal/scheduler/dispatcher.go`，并保留
+`GetTurn` 兜底轮询与无 SSE 时降级，见 [`docs/coordinator/19-sse-streaming.md`](coordinator/19-sse-streaming.md)。
 
 ### 8.5 超时
 

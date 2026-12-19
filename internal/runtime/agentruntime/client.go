@@ -332,18 +332,19 @@ func (c *Client) ListMessages(ctx context.Context, sessionID string, afterSeq in
 	return flat, next, nil
 }
 
-// Events opens the SSE stream at GET /v1/sessions/{id}/events. The returned
-// channel closes when the stream ends or ctx is cancelled. A zero HTTP timeout
-// is used for the streaming request even if the JSON client has one, because a
-// long turn can easily outlive a request/response timeout.
-func (c *Client) Events(ctx context.Context, sessionID string, afterEventID int64) (<-chan runtime.Event, error) {
+// StreamEvents opens the SSE stream at GET /v1/sessions/{id}/events and
+// exposes replay metadata. The returned channel closes when the stream ends or
+// ctx is cancelled. A zero HTTP timeout is used for the streaming request even
+// if the JSON client has one, because a long turn can easily outlive a
+// request/response timeout.
+func (c *Client) StreamEvents(ctx context.Context, sessionID string, afterEventID int64) (runtime.EventStream, error) {
 	if sessionID == "" {
-		return nil, fmt.Errorf("agentruntime.Events: session id is required")
+		return runtime.EventStream{}, fmt.Errorf("agentruntime.Events: session id is required")
 	}
 	path := "/v1/sessions/" + sessionID + "/events?after_event_id=" + strconv.FormatInt(afterEventID, 10)
 	req, err := c.request(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return nil, fmt.Errorf("agentruntime.Events: %w", err)
+		return runtime.EventStream{}, fmt.Errorf("agentruntime.Events: %w", err)
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	if afterEventID > 0 {
@@ -353,12 +354,13 @@ func (c *Client) Events(ctx context.Context, sessionID string, afterEventID int6
 	hc.Timeout = 0
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("agentruntime.Events: %w", err)
+		return runtime.EventStream{}, fmt.Errorf("agentruntime.Events: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		return nil, fmt.Errorf("agentruntime.Events: %w", decodeHTTPError(resp))
+		return runtime.EventStream{}, fmt.Errorf("agentruntime.Events: %w", decodeHTTPError(resp))
 	}
+	truncated := strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-SSE-Replay-Truncated")), "true")
 	out := make(chan runtime.Event)
 	go func() {
 		defer close(out)
@@ -429,8 +431,20 @@ func (c *Client) Events(ctx context.Context, sessionID string, afterEventID int6
 			emit()
 		}
 	}()
-	return out, nil
+	return runtime.EventStream{Events: out, ReplayTruncated: truncated}, nil
 }
+
+// Events opens the SSE stream and returns only its event channel. Callers
+// that need X-SSE-Replay-Truncated use StreamEvents.
+func (c *Client) Events(ctx context.Context, sessionID string, afterEventID int64) (<-chan runtime.Event, error) {
+	stream, err := c.StreamEvents(ctx, sessionID, afterEventID)
+	if err != nil {
+		return nil, err
+	}
+	return stream.Events, nil
+}
+
+var _ runtime.EventStreamer = (*Client)(nil)
 
 // Cancel calls POST /v1/sessions/{id}/cancel and returns the number of
 // cancelled running+queued turns reported by the node.

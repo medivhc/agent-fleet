@@ -24,26 +24,37 @@ var fakeIDSeq atomic.Int64
 // FakeRuntime is an in-memory httptest agent-runtime used by registry, results,
 // migration and API tests. It models health/version plus the session, turn,
 // message and cancel endpoints W-13 depends on.
+const fakeEventRetention = 256
+
 type FakeRuntime struct {
 	Server  *httptest.Server
 	Version runtime.RuntimeVersion
 
-	mu           sync.Mutex
-	sessions     map[string]*fakeSession
-	idempotency  map[string]runtime.Turn // sessionID + "|" + Idempotency-Key
-	turnStatus   string
-	failCreate   bool
-	failSubmit   bool
-	submitted    []SubmittedTurn
-	cancelCalls  int
-	createInputs []runtime.CreateSessionRequest
-	usage        domain.Usage
+	mu             sync.Mutex
+	sessions       map[string]*fakeSession
+	idempotency    map[string]runtime.Turn // sessionID + "|" + Idempotency-Key
+	turnStatus     string
+	failCreate     bool
+	failSubmit     bool
+	sseUnsupported bool
+	ssePaused      bool
+	sseConnections int
+	sseAfterIDs    []int64
+	submitted      []SubmittedTurn
+	cancelCalls    int
+	createInputs   []runtime.CreateSessionRequest
+	usage          domain.Usage
+	closed         bool
 }
 
 type fakeSession struct {
-	session  runtime.Session
-	turns    []runtime.Turn
-	messages []runtime.Message
+	session     runtime.Session
+	turns       []runtime.Turn
+	messages    []runtime.Message
+	events      []runtime.Event
+	nextEventID int64
+	notify      chan struct{}
+	streamDrop  chan struct{}
 }
 
 // SubmittedTurn records one POST /v1/sessions/{id}/turns request.
@@ -79,6 +90,7 @@ func NewFakeRuntime(t *testing.T) *FakeRuntime {
 	mux.HandleFunc("POST /v1/sessions/{id}/cancel", f.handleCancel)
 	mux.HandleFunc("POST /v1/sessions/{id}/complete", f.handleComplete)
 	mux.HandleFunc("GET /v1/sessions/{id}/usage", f.handleUsage)
+	mux.HandleFunc("GET /v1/sessions/{id}/events", f.handleEvents)
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, map[string]any{
 			"error": map[string]any{
@@ -89,8 +101,32 @@ func NewFakeRuntime(t *testing.T) *FakeRuntime {
 		})
 	})
 	f.Server = httptest.NewServer(mux)
-	t.Cleanup(f.Server.Close)
+	t.Cleanup(f.Close)
 	return f
+}
+
+// Close shuts down the fake runtime and terminates active SSE streams first
+// so httptest.Server.Close cannot block on long-lived event subscriptions.
+func (f *FakeRuntime) Close() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.closed = true
+	for _, s := range f.sessions {
+		if s.streamDrop != nil {
+			close(s.streamDrop)
+			s.streamDrop = make(chan struct{})
+		}
+		if s.notify != nil {
+			close(s.notify)
+			s.notify = make(chan struct{})
+		}
+	}
+	f.mu.Unlock()
+	f.Server.CloseClientConnections()
+	f.Server.Close()
 }
 
 // URL returns the fake runtime base URL with no trailing slash.
@@ -108,7 +144,10 @@ func (f *FakeRuntime) SeedSession(id string, sess runtime.Session, msgs ...runti
 	}
 	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].Seq < msgs[j].Seq })
 	cp := append([]runtime.Message(nil), msgs...)
-	f.sessions[id] = &fakeSession{session: sess, messages: cp}
+	f.sessions[id] = &fakeSession{
+		session: sess, messages: cp,
+		notify: make(chan struct{}), streamDrop: make(chan struct{}),
+	}
 }
 
 // SetTurnStatus controls the status of turns created by SubmitTurn.
@@ -164,6 +203,10 @@ func (f *FakeRuntime) CompleteTurn(sessionID, turnID, status, finishReason, erro
 			})
 		}
 		s.session.Status = status
+		f.emitLocked(s, "turn.finished", map[string]any{
+			"turn_id": turnID, "status": status, "finish_reason": finishReason,
+			"error_code": errorCode, "error_message": errorMessage,
+		})
 		return true
 	}
 	return false
@@ -174,6 +217,12 @@ func (f *FakeRuntime) CompleteTurn(sessionID, turnID, status, finishReason, erro
 func (f *FakeRuntime) RemoveSession(sessionID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if s, ok := f.sessions[sessionID]; ok {
+		f.dropStreamsLocked(s)
+		if s.notify != nil {
+			close(s.notify)
+		}
+	}
 	delete(f.sessions, sessionID)
 	prefix := sessionID + "|"
 	for k := range f.idempotency {
@@ -252,6 +301,114 @@ func (f *FakeRuntime) CancelCalls() int {
 	return f.cancelCalls
 }
 
+// SetSSEUnsupported makes GET /events return 501 so tests can exercise the
+// polling fallback path used by runtimes without SSE support.
+func (f *FakeRuntime) SetSSEUnsupported(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sseUnsupported = v
+}
+
+// SetSSEPaused makes new GET /events connections return 503 while keeping
+// existing event history. Tests use it to hold a client disconnected while
+// more events than the retention window accumulate.
+func (f *FakeRuntime) SetSSEPaused(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ssePaused = v
+}
+
+// SSEConnections returns how many GET /events requests were accepted or
+// rejected (including unsupported/paused attempts).
+func (f *FakeRuntime) SSEConnections() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sseConnections
+}
+
+// SSEAfterIDs returns the after_event_id of each GET /events request in order.
+func (f *FakeRuntime) SSEAfterIDs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.sseAfterIDs...)
+}
+
+// LastEventID returns the most recently assigned SSE event id for a session.
+func (f *FakeRuntime) LastEventID(sessionID string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.sessions[sessionID]; ok {
+		return s.nextEventID
+	}
+	return 0
+}
+
+// DropEventStreams closes active SSE responses for one session (or all
+// sessions when sessionID is empty) without deleting session state. The next
+// client subscription resumes from Last-Event-ID.
+func (f *FakeRuntime) DropEventStreams(sessionID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if sessionID != "" {
+		if s, ok := f.sessions[sessionID]; ok {
+			f.dropStreamsLocked(s)
+		}
+		return
+	}
+	for _, s := range f.sessions {
+		f.dropStreamsLocked(s)
+	}
+}
+
+// PublishEvent appends one SSE event to a session's retained history and wakes
+// live subscribers. It returns false when the session does not exist or data
+// cannot be encoded.
+func (f *FakeRuntime) PublishEvent(sessionID, eventType string, data any) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		return false
+	}
+	return f.emitLocked(s, eventType, data) != nil
+}
+
+func (f *FakeRuntime) dropStreamsLocked(s *fakeSession) {
+	if s.streamDrop != nil {
+		close(s.streamDrop)
+	}
+	s.streamDrop = make(chan struct{})
+}
+
+func (f *FakeRuntime) emitLocked(s *fakeSession, eventType string, data any) *runtime.Event {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	s.nextEventID++
+	ev := runtime.Event{ID: s.nextEventID, Type: eventType, Data: raw}
+	s.events = append(s.events, ev)
+	if len(s.events) > fakeEventRetention {
+		s.events = append([]runtime.Event(nil), s.events[len(s.events)-fakeEventRetention:]...)
+	}
+	if s.notify != nil {
+		close(s.notify)
+	}
+	s.notify = make(chan struct{})
+	return &ev
+}
+
+func eventsAfterLocked(s *fakeSession, after int64) ([]runtime.Event, bool) {
+	truncated := len(s.events) > 0 && after < s.events[0].ID-1
+	out := make([]runtime.Event, 0)
+	for _, ev := range s.events {
+		if ev.ID > after {
+			out = append(out, ev)
+		}
+	}
+	return out, truncated
+}
+
 func (f *FakeRuntime) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req runtime.CreateSessionRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -278,7 +435,10 @@ func (f *FakeRuntime) handleCreateSession(w http.ResponseWriter, r *http.Request
 		Metadata:  req.Metadata,
 		Usage:     f.usage,
 	}
-	f.sessions[id] = &fakeSession{session: sess}
+	f.sessions[id] = &fakeSession{
+		session: sess,
+		notify:  make(chan struct{}), streamDrop: make(chan struct{}),
+	}
 	f.createInputs = append(f.createInputs, req)
 	writeJSON(w, http.StatusCreated, sess)
 }
@@ -350,6 +510,12 @@ func (f *FakeRuntime) handleSubmitTurn(w http.ResponseWriter, r *http.Request) {
 	f.submitted = append(f.submitted, SubmittedTurn{
 		SessionID: sessionID, Input: body.Input, IdempotencyKey: key, Turn: turn,
 	})
+	f.emitLocked(s, "turn.started", map[string]any{
+		"turn_id": turn.ID, "seq": turn.Seq, "status": turn.Status,
+	})
+	if turn.Status == "completed" || turn.Status == "failed" || turn.Status == "cancelled" || turn.Status == "interrupted" {
+		f.emitLocked(s, "turn.finished", map[string]any{"turn_id": turn.ID, "status": turn.Status})
+	}
 	writeJSON(w, http.StatusAccepted, turn)
 }
 
@@ -435,6 +601,87 @@ func (f *FakeRuntime) handleGetTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeErr(w, http.StatusNotFound, "turn_not_found", "turn not found", false)
+}
+
+func (f *FakeRuntime) handleEvents(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after_event_id"), 10, 64)
+	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			after = n
+		}
+	}
+	f.mu.Lock()
+	f.sseConnections++
+	f.sseAfterIDs = append(f.sseAfterIDs, after)
+	if f.sseUnsupported {
+		f.mu.Unlock()
+		writeErr(w, http.StatusNotImplemented, "not_implemented", "SSE events are disabled by the fake", false)
+		return
+	}
+	if f.ssePaused {
+		f.mu.Unlock()
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "SSE streams are paused by the fake", true)
+		return
+	}
+	s, ok := f.sessions[sessionID]
+	if !ok {
+		f.mu.Unlock()
+		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	replay, truncated := eventsAfterLocked(s, after)
+	f.mu.Unlock()
+
+	if truncated {
+		w.Header().Set("X-SSE-Replay-Truncated", "true")
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	flush := func() {
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	writeEvent := func(ev runtime.Event) {
+		_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+	}
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	cursor := after
+	for _, ev := range replay {
+		writeEvent(ev)
+		cursor = ev.ID
+	}
+	flush()
+	for {
+		f.mu.Lock()
+		cur, ok := f.sessions[sessionID]
+		if !ok {
+			f.mu.Unlock()
+			return
+		}
+		newEvents, _ := eventsAfterLocked(cur, cursor)
+		drop := cur.streamDrop
+		notify := cur.notify
+		f.mu.Unlock()
+		for _, ev := range newEvents {
+			writeEvent(ev)
+			cursor = ev.ID
+		}
+		if len(newEvents) > 0 {
+			flush()
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-drop:
+			return
+		case <-notify:
+		}
+	}
 }
 
 func (f *FakeRuntime) handleUsage(w http.ResponseWriter, r *http.Request) {

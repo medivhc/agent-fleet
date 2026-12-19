@@ -56,33 +56,42 @@ type envOptions struct {
 	nodeWeights            map[domain.NodeID]float64
 	autoMigrateBackoff     time.Duration
 	autoMigrateMaxFailures int
+	sseSilence             time.Duration
+	fallbackPoll           time.Duration
+	progressThrottle       time.Duration
+	waitTimeout            time.Duration
 }
 
 type env struct {
-	t          *testing.T
-	db         *store.DB
-	dbPath     string
-	audit      audit.Recorder
-	reg        registry.Registry
-	res        *results.Service
-	dispatcher *scheduler.HTTPDispatcher
-	sched      scheduler.Service
-	srv        *httptest.Server
-	runtimes   map[domain.NodeID]*testutil.FakeRuntime
-	factory    runtimeFactory
-	closed     bool
+	t           *testing.T
+	db          *store.DB
+	dbPath      string
+	audit       audit.Recorder
+	reg         registry.Registry
+	res         *results.Service
+	dispatcher  *scheduler.HTTPDispatcher
+	sched       scheduler.Service
+	srv         *httptest.Server
+	runtimes    map[domain.NodeID]*testutil.FakeRuntime
+	factory     runtimeFactory
+	waitTimeout time.Duration
+	closed      bool
 }
 
 func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut ...func(*envOptions)) *env {
 	t.Helper()
 	opts := envOptions{
-		reconcile: 15 * time.Millisecond,
-		poll:      5 * time.Millisecond,
-		retryBase: 2 * time.Millisecond,
-		start:     true,
+		reconcile:   15 * time.Millisecond,
+		poll:        5 * time.Millisecond,
+		retryBase:   2 * time.Millisecond,
+		start:       true,
+		waitTimeout: 5 * time.Second,
 	}
 	for _, fn := range mut {
 		fn(&opts)
+	}
+	if opts.waitTimeout <= 0 {
+		opts.waitTimeout = 5 * time.Second
 	}
 	if opts.dbPath == "" {
 		opts.dbPath = filepath.Join(t.TempDir(), "agent.db")
@@ -148,6 +157,8 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 	disp := scheduler.NewHTTPDispatcher(scheduler.DispatcherDeps{
 		Store: db, Results: resSvc, Runtime: factory,
 		Clock: clock.System{}, IDs: id.New(), PollInterval: 3 * time.Millisecond,
+		SSESilenceTimeout: opts.sseSilence, FallbackPollInterval: opts.fallbackPoll,
+		ProgressThrottle: opts.progressThrottle,
 	})
 	migrator := migration.New(db, factory, migration.Options{Clock: clock.System{}, IDs: id.New()})
 	sched := scheduler.New(scheduler.Deps{
@@ -174,6 +185,7 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 	e := &env{
 		t: t, db: db, dbPath: opts.dbPath, audit: auditRec, reg: reg, res: resSvc,
 		dispatcher: disp, sched: sched, srv: srv, runtimes: runtimes, factory: factory,
+		waitTimeout: opts.waitTimeout,
 	}
 	t.Cleanup(e.close)
 	if opts.start {
@@ -304,16 +316,28 @@ func (e *env) getTask(id string) taskDetail {
 
 func (e *env) waitTask(id string, timeout time.Duration, pred func(domain.Task) bool) domain.Task {
 	e.t.Helper()
-	var got domain.Task
-	testutil.Eventually(e.t, timeout, func() bool {
+	deadline := time.Now().Add(timeout)
+	var (
+		got     domain.Task
+		lastErr error
+	)
+	for {
 		task, err := e.db.GetTask(context.Background(), domain.TaskID(id))
 		if err != nil {
-			return false
+			lastErr = err
+		} else {
+			got = task
+			if pred(task) {
+				return task
+			}
 		}
-		got = task
-		return pred(task)
-	})
-	return got
+		if time.Now().After(deadline) {
+			attempts, _ := e.db.ListAttempts(context.Background(), domain.TaskID(id))
+			e.t.Fatalf("task %s condition not met within %s: last=%+v err=%v attempts=%+v",
+				id, timeout, got, lastErr, attempts)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (e *env) storeTask(id string) domain.Task {

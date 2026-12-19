@@ -35,7 +35,7 @@ func TestE2EAutoMigrationOnNodeLoss(t *testing.T) {
 
 	// Simulate node-a going offline: endpoint disappears and registry marks it
 	// unavailable. The scheduler should migrate instead of retrying cold.
-	rtA.Server.Close()
+	rtA.Close()
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "simulated loss"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestE2EAutoMigrationFailureThrottles(t *testing.T) {
 		return task.State == domain.TaskRunning
 	})
 
-	rtA.Server.Close()
+	rtA.Close()
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "simulated loss"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestE2EAutoMigrationExhaustedAwaitsHuman(t *testing.T) {
 	env.waitTask(id, 2*time.Second, func(task domain.Task) bool {
 		return task.State == domain.TaskRunning
 	})
-	rtA.Server.Close()
+	rtA.Close()
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "simulated loss"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
@@ -335,7 +335,7 @@ func TestE2EAutoMigrationManualModeNoAuto(t *testing.T) {
 	env.waitTask(id, 2*time.Second, func(task domain.Task) bool {
 		return task.State == domain.TaskRunning
 	})
-	rtA.Server.Close()
+	rtA.Close()
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "simulated loss"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestE2EAutoMigrationNoCapableTarget(t *testing.T) {
 	env.waitTask(id, 2*time.Second, func(task domain.Task) bool {
 		return task.State == domain.TaskRunning
 	})
-	rtA.Server.Close()
+	rtA.Close()
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "simulated loss"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
@@ -461,24 +461,27 @@ func TestE2EAutoMigrationIgnoresOldNodeRecovery(t *testing.T) {
 	}, func(o *envOptions) {
 		o.nodeWeights = map[domain.NodeID]float64{"node-a": 10, "node-b": 1}
 		o.retryBase = 2 * time.Millisecond
+		// Under concurrent load failover can queue behind other goroutines;
+		// keep a configurable, generous ceiling so real failures still fail.
+		o.waitTimeout = 5 * time.Second
 	})
 
 	id := env.createTaskOK(taskBody("", 3, "5s", "text"), map[string]string{"X-Fleet-Issuer": "ci"})
-	old := env.waitSubmitted(rtA, 1, 3*time.Second)[0]
-	env.waitTask(id, 2*time.Second, func(task domain.Task) bool {
+	old := env.waitSubmitted(rtA, 1, env.waitTimeout)[0]
+	env.waitTask(id, env.waitTimeout, func(task domain.Task) bool {
 		return task.State == domain.TaskRunning
 	})
-	// Isolate node-a without closing its runtime: its dispatcher keeps polling
-	// the old turn, while the scheduler hands the task to node-b.
+	// Isolate node-a without closing its runtime: its dispatcher stays
+	// subscribed to the old turn, while the scheduler hands the task to node-b.
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "isolated"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
-	submitted := env.waitSubmitted(rtB, 1, 4*time.Second)[0]
-	testutil.Eventually(t, 2*time.Second, func() bool {
+	submitted := env.waitSubmitted(rtB, 1, env.waitTimeout)[0]
+	testutil.Eventually(t, env.waitTimeout, func() bool {
 		migs, err := env.db.ListMigrations(context.Background(), domain.TaskID(id))
 		return err == nil && len(migs) == 1 && migs[0].State == domain.MigrationCompleted
 	})
-	env.waitTask(id, 2*time.Second, func(task domain.Task) bool {
+	env.waitTask(id, env.waitTimeout, func(task domain.Task) bool {
 		return task.State == domain.TaskRunning && task.Attempts == 2 &&
 			task.AssignedNode != nil && *task.AssignedNode == "node-b"
 	})
@@ -512,7 +515,7 @@ func TestE2EAutoMigrationIgnoresOldNodeRecovery(t *testing.T) {
 	if !rtB.CompleteTurn(submitted.SessionID, submitted.Turn.ID, "completed", "stop", "", "", "new result on node-b") {
 		t.Fatal("CompleteTurn on node-b failed")
 	}
-	task = env.waitTask(id, 3*time.Second, func(task domain.Task) bool {
+	task = env.waitTask(id, env.waitTimeout, func(task domain.Task) bool {
 		return task.State == domain.TaskSucceeded
 	})
 	if task.Result == nil || task.Result.Summary != "new result on node-b" || task.Result.Attempt != 2 {

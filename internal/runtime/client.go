@@ -102,6 +102,20 @@ type Event struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// EventStream is an opened runtime SSE subscription. ReplayTruncated mirrors
+// X-SSE-Replay-Truncated; when true the caller must reconcile through the
+// messages/turns endpoints because the server dropped older retained events.
+type EventStream struct {
+	Events          <-chan Event
+	ReplayTruncated bool
+}
+
+// EventStreamer is implemented by clients that can expose SSE response
+// metadata. RuntimeClient.Events remains the minimal streaming surface.
+type EventStreamer interface {
+	StreamEvents(ctx context.Context, sessionID string, afterEventID int64) (EventStream, error)
+}
+
 // RuntimeFactory builds a client for one node (endpoint + token from config).
 type RuntimeFactory interface {
 	ForNode(ctx context.Context, n domain.Node) (RuntimeClient, error)
