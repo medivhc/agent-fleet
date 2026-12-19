@@ -131,6 +131,44 @@ func TestTurnEndpointsAndSSE(t *testing.T) {
 	}
 }
 
+func TestStreamEventsReplayTruncatedHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sessions/ses_t/events" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.URL.Query().Get("after_event_id"); got != "12" {
+			t.Errorf("after_event_id = %q, want 12", got)
+		}
+		if got := r.Header.Get("Last-Event-ID"); got != "12" {
+			t.Errorf("Last-Event-ID = %q, want 12", got)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-SSE-Replay-Truncated", "true")
+		_, _ = io.WriteString(w, "id: 300\nevent: message.delta\ndata: {\"turn_id\":\"trn_1\",\"delta\":\"hi\"}\n\n")
+	}))
+	defer srv.Close()
+	c, err := New(Options{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := c.StreamEvents(context.Background(), "ses_t", 12)
+	if err != nil {
+		t.Fatalf("StreamEvents: %v", err)
+	}
+	if !stream.ReplayTruncated {
+		t.Fatal("ReplayTruncated = false, want true")
+	}
+	got := make([]runtime.Event, 0, 1)
+	for ev := range stream.Events {
+		got = append(got, ev)
+	}
+	if len(got) != 1 || got[0].ID != 300 || got[0].Type != "message.delta" ||
+		!strings.Contains(string(got[0].Data), `"delta":"hi"`) {
+		t.Fatalf("events = %+v", got)
+	}
+}
+
 func TestUsageEnvelopeDirectAndFallback(t *testing.T) {
 	want := domain.Usage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7, CostUSD: 0.5}
 	var mode atomic.Int32

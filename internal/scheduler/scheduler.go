@@ -287,10 +287,13 @@ func (s *scheduler) queueTick(ctx context.Context) {
 			}
 		}
 	}
-	// Migrate lost/offline attempts after promotion and before claiming,
-	// otherwise a retry_wait task would be claimed and dispatched as a fresh
-	// cold session before the migrator can preserve its context.
-	s.autoMigrateTick(ctx)
+	// Evaluate automatic migration and the claim-loop migration gate against
+	// the same snapshot. Otherwise claimOne could observe a migration backoff
+	// as expired microseconds after autoMigrateTick saw it still active, and
+	// cold-dispatch a context-free retry in the gap. Claim timestamps and
+	// deadlines still use a fresh clock reading after migration work.
+	migrationNow := s.deps.Clock.Now().UTC()
+	s.autoMigrateTickAt(ctx, migrationNow)
 	if s.deps.Metrics != nil {
 		if tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: domain.TaskQueued, Limit: 200}); err == nil {
 			s.deps.Metrics.Observe("fleet_queue_depth", float64(len(tasks)), nil)
@@ -315,7 +318,7 @@ func (s *scheduler) queueTick(ctx context.Context) {
 		default:
 			return
 		}
-		launched := s.claimOne(ctx, nodes)
+		launched := s.claimOne(ctx, nodes, migrationNow)
 		if !launched {
 			<-s.sem
 			return
@@ -365,7 +368,7 @@ func (s *scheduler) nodeSnapshot(ctx context.Context) ([]domain.Node, error) {
 
 // claimOne claims at most one queued task. The caller holds one semaphore slot
 // and releases it if claimOne returns false.
-func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node) bool {
+func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node, migrationNow time.Time) bool {
 	s.mu.Lock()
 	if len(s.active) >= s.deps.Options.MaxRunningTasks {
 		s.mu.Unlock()
@@ -395,7 +398,7 @@ func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node) bool {
 		}
 		// A queued task that is waiting on automatic migration backoff or an
 		// in-progress handoff must not be cold-dispatched by this loop.
-		if s.skipQueuedForAutoMigration(ctx, t) {
+		if s.skipQueuedForAutoMigration(ctx, t, migrationNow) {
 			continue
 		}
 		attemptNo := t.Attempts + 1
@@ -581,6 +584,10 @@ func (s *scheduler) reconcileTick(ctx context.Context) {
 // and hands their task context to a healthy capable node before the normal
 // reconciler turns the failure into a context-free retry.
 func (s *scheduler) autoMigrateTick(ctx context.Context) {
+	s.autoMigrateTickAt(ctx, s.deps.Clock.Now().UTC())
+}
+
+func (s *scheduler) autoMigrateTickAt(ctx context.Context, now time.Time) {
 	if s.deps.Migrator == nil || s.deps.Store == nil || s.deps.Router == nil || ctx.Err() != nil {
 		return
 	}
@@ -611,13 +618,13 @@ func (s *scheduler) autoMigrateTick(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			s.autoMigrateTask(ctx, t, nodes, byID)
+			s.autoMigrateTask(ctx, t, nodes, byID, now)
 		}
 	}
 }
 
 // autoMigrateTask evaluates one task and executes at most one handoff.
-func (s *scheduler) autoMigrateTask(ctx context.Context, t domain.Task, nodes []domain.Node, byID map[domain.NodeID]domain.Node) {
+func (s *scheduler) autoMigrateTask(ctx context.Context, t domain.Task, nodes []domain.Node, byID map[domain.NodeID]domain.Node, now time.Time) {
 	if !autoMigrationEnabled(t) {
 		return
 	}
@@ -658,7 +665,6 @@ func (s *scheduler) autoMigrateTask(ctx context.Context, t domain.Task, nodes []
 		return
 	}
 
-	now := s.deps.Clock.Now().UTC()
 	migs, err := s.deps.Store.ListMigrations(ctx, t.ID)
 	if err != nil {
 		return
@@ -818,7 +824,7 @@ func nodeAvailableForAutoMigration(n domain.Node) bool {
 // attempt is still inside automatic-migration backoff, has a fresh in-progress
 // migration, or has exhausted its migration budget and should be handed to
 // awaiting_human instead of being claimed as a cold attempt.
-func (s *scheduler) skipQueuedForAutoMigration(ctx context.Context, t domain.Task) bool {
+func (s *scheduler) skipQueuedForAutoMigration(ctx context.Context, t domain.Task, now time.Time) bool {
 	if s.deps.Migrator == nil || !autoMigrationEnabled(t) {
 		return false
 	}
@@ -840,7 +846,6 @@ func (s *scheduler) skipQueuedForAutoMigration(ctx context.Context, t domain.Tas
 	if err != nil {
 		return false
 	}
-	now := s.deps.Clock.Now().UTC()
 	failures := 0
 	for i := range migs {
 		m := &migs[i]

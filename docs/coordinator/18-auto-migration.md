@@ -10,7 +10,7 @@
 |---|---|
 | 自动迁移扫描（offline/quarantined 活跃 attempt、lost 重试 attempt） | `internal/scheduler/scheduler.go` (`autoMigrateTick` / `autoMigrateTask`) |
 | 自动迁移选择健康且满足能力的异节点目标 | `Router.Route` + `Migrator.Plan` |
-| 迁移失败退避期间阻止冷重试抢跑 | `deferRetryWait` |
+| 迁移失败退避期间阻止冷重试抢跑 | `deferRetryWait` + `queueTick` 共享 `tickNow` |
 | 连续失败达到上限转 `awaiting_human` | `holdTaskForHuman` |
 | `coord` 向调度器注入 `Migrator` | `cmd/agent-fleet/main.go` |
 | 任务迁移记录查询 API | `internal/api/migrations.go`、`GET /v1/tasks/{id}/migrations` |
@@ -55,6 +55,8 @@ attempt 终态/版本 CAS 被幂等拒绝。提交前若旧节点 dispatcher 恰
    - 写审计 `task.auto_migration_failed`；
    - 在退避窗口内调用 `deferRetryWait` 把 `retry_wait` 的 `next_attempt_at` 推后，
      避免 `PromoteDueRetries` 在迁移重试前派发一次丢失上下文的冷 attempt；
+     `queueTick` 以同一 `tickNow` 执行自动迁移与 claim，避免已晋升 `queued` 的
+     任务在退避截止边界被冷派发（W-19 顺带修复）；
    - 到达失败上限时写 `task.awaiting_human` 事件与审计
      `task.auto_migration_exhausted`，任务转 `awaiting_human`，`last_error.code=migration_failed`。
 2. `holdTaskForHuman` 会将仍活跃的源 attempt 落为 `lost`，并在任务 metadata 记录

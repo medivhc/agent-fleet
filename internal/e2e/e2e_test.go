@@ -299,7 +299,7 @@ func TestE2ENodeFailureRetryToHealthyNode(t *testing.T) {
 
 	// Simulate killing node-a: its HTTP endpoint disappears and the registry
 	// no longer offers it as a candidate.
-	rtA.Server.Close()
+	rtA.Close()
 	if err := env.reg.Mark(context.Background(), "node-a", domain.NodeQuarantined, "simulated crash"); err != nil {
 		t.Fatalf("Mark node-a: %v", err)
 	}
