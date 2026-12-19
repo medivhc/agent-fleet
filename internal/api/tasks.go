@@ -25,6 +25,7 @@ const (
 type createTaskRequest struct {
 	Goal         string                   `json:"goal"`
 	Acceptance   string                   `json:"acceptance"`
+	To           string                   `json:"to,omitempty"` // platoon target hint (§12.8)
 	ParentID     *string                  `json:"parent_id"`
 	Capabilities domain.CapabilityRequest `json:"capabilities"`
 	Priority     *int                     `json:"priority"`
@@ -213,6 +214,18 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if issuer == "" {
 		issuer = "api"
 	}
+	// A task submitted by platoon is tagged source=platoon so the platoon
+	// facade and later routing/audit can distinguish it from generic API
+	// traffic (§12.8).
+	source := "api"
+	if strings.EqualFold(issuer, "platoon") {
+		source = "platoon"
+	}
+	to := strings.TrimSpace(req.To)
+	if len(to) > 1024 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "to must be <= 1024 bytes", false)
+		return
+	}
 	metadata := make(map[string]string, len(req.Metadata))
 	for k, v := range req.Metadata {
 		if k == "issuer" {
@@ -220,12 +233,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		metadata[k] = v
 	}
+	if to != "" {
+		metadata["platoon_to"] = to
+	}
 
 	task := domain.Task{
 		ID:           domain.TaskID(s.deps.IDs.New(domain.PrefixTask)),
 		ParentID:     toTaskID(parentID),
 		Issuer:       issuer,
-		Source:       "api",
+		Source:       source,
 		Goal:         req.Goal,
 		Acceptance:   req.Acceptance,
 		Capabilities: req.Capabilities,
@@ -339,6 +355,10 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeError(w, http.StatusServiceUnavailable, "task_service_unavailable",
 			"task persistence is not configured", true)
+		return
+	}
+	if isPlatoonRequest(r) {
+		s.handlePlatoonTaskSnapshot(w, r)
 		return
 	}
 	id := domain.TaskID(r.PathValue("id"))

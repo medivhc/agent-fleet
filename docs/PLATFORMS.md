@@ -19,6 +19,8 @@
 - **数据目录**：默认 `~/.agent-fleet`，权限 `0700`；`agent.db` 权限 `0600`。
 - **监听地址**：默认 `127.0.0.1:7420`；非 loopback 必须配置 `api_token_file`。
 - **网络**：节点 endpoint 使用 nexus `.internal` 主机名；不绑定 `0.0.0.0`/公网。
+- **W-14 platoon 互通**：仅使用标准库 `net/http` 与 URL 解析，无平台特定 syscall；
+  随 CI 的 `windows/amd64`、`android/arm64` 交叉编译与测试矩阵一起验证。
 
 ## 待 W-10/W-15 验证
 

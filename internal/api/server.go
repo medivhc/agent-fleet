@@ -55,6 +55,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks", s.handleCreateTask)
 	s.mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.handleGetTask)
+	s.mux.HandleFunc("GET /v1/tasks/{id}/platoon", s.handlePlatoonTaskSnapshot)
 	s.mux.HandleFunc("GET /v1/tasks/{id}/attempts", s.handleListAttempts)
 	s.mux.HandleFunc("GET /v1/tasks/{id}/events", s.handleTaskEvents)
 	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.handleCancelTask)
