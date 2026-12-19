@@ -86,3 +86,12 @@ W-26 节点熔断联动已完成：新增持久化 `nodes.dispatch_failures` 连
 provider 失败不计入），派发成功恢复降级状态，人工 resume 清零计数与冷却；调度器
 派发/对账终态接线到 `registry.DispatchRecorder`。实现说明见
 [`docs/coordinator/26-node-circuit-breaker.md`](docs/coordinator/26-node-circuit-breaker.md)。
+
+## W-27 补记
+
+W-27 背压、公平与优先级老化已完成：调度器 claim 按有效优先级
+`priority DESC, created_at ASC` 排序，等待超过 5 分钟临时 +1（上限 10）；
+新增 `issuer_max_running`（默认 8）限制单 issuer 活跃任务并让其他 issuer
+使用空闲容量；无候选节点/超限排队写 `no_capacity`/`issuer_max_running` 原因与
+去重 `task.queued` 事件。实现说明见
+[`docs/coordinator/27-backpressure-fairness-priority.md`](docs/coordinator/27-backpressure-fairness-priority.md)。

@@ -266,6 +266,7 @@ func runCoord(args []string) error {
 		Options: scheduler.Options{
 			MaxRunningTasks:        cfg.MaxRunningTasks,
 			MaxQueue:               cfg.MaxQueue,
+			IssuerMaxRunning:       cfg.IssuerMaxRunning,
 			DispatchWorkers:        cfg.DispatchWorkers,
 			DefaultMaxAttempts:     cfg.DefaultMaxAttempts,
 			LeaseTTL:               cfg.LeaseTTL.Std(),
@@ -364,6 +365,8 @@ func runDoctor(args []string) error {
 	fmt.Printf("listen: %s\n", cfg.Listen)
 	fmt.Printf("data_dir: %s\n", cfg.DataDir)
 	fmt.Printf("nodes: %d configured\n", len(cfg.Nodes))
+	fmt.Printf("backpressure: max_running=%d max_queue=%d issuer_max_running=%d\n",
+		cfg.MaxRunningTasks, cfg.MaxQueue, cfg.IssuerMaxRunning)
 	fmt.Printf("dispatcher: mode=%s poll=%s sse_silence=%s fallback_poll=%s progress_throttle=%s\n",
 		cfg.Dispatcher.Mode, cfg.Dispatcher.PollInterval.Std(), cfg.Dispatcher.SSESilenceTimeout.Std(),
 		cfg.Dispatcher.FallbackPollInterval.Std(), cfg.Dispatcher.ProgressThrottle.Std())

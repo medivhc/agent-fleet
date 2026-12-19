@@ -29,6 +29,8 @@ type Store interface {
 	CreateTaskWithQueueLimit(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord, maxQueue int) (task domain.Task, created bool, err error)
 	GetTask(ctx context.Context, id domain.TaskID) (domain.Task, error)
 	ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Task, string, error)
+	ListQueuedForClaim(ctx context.Context, now time.Time, agingAfter time.Duration, limit int) ([]domain.Task, error)
+	CountActiveTasksByIssuer(ctx context.Context) (map[string]int, error)
 	CancelTask(ctx context.Context, id domain.TaskID, actor string) (int, error)
 	RetryTask(ctx context.Context, id domain.TaskID, actor string) (domain.Task, error)
 	ClaimTask(ctx context.Context, taskID domain.TaskID, nodeID domain.NodeID, attempt domain.Attempt, owner string, ttl time.Duration, routePayload []byte, now time.Time) (domain.Claim, error)

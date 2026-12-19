@@ -41,9 +41,13 @@ type Dispatcher interface {
 type Options struct {
 	MaxRunningTasks    int
 	MaxQueue           int
+	IssuerMaxRunning   int
 	DispatchWorkers    int
 	DefaultMaxAttempts int
 	LeaseTTL           time.Duration
+	// PriorityAgingAfter adds +1 (capped at 10) to a queued task's effective
+	// priority once it has waited this long (§7.6). Zero uses the 5m default.
+	PriorityAgingAfter time.Duration
 	// PollInterval is how often the queue is scanned when no Enqueue wakeup
 	// arrives. ReconcileInterval controls active-attempt reconciliation.
 	PollInterval      time.Duration
@@ -86,12 +90,14 @@ type Deps struct {
 }
 
 const (
-	defaultMaxRunning  = 32
-	defaultWorkers     = 8
-	defaultLeaseTTL    = 30 * time.Second
-	defaultPollEvery   = 50 * time.Millisecond
-	defaultReconcileIn = time.Second
-	defaultMaxAttempts = 3
+	defaultMaxRunning       = 32
+	defaultIssuerMaxRunning = 8
+	defaultPriorityAging    = 5 * time.Minute
+	defaultWorkers          = 8
+	defaultLeaseTTL         = 30 * time.Second
+	defaultPollEvery        = 50 * time.Millisecond
+	defaultReconcileIn      = time.Second
+	defaultMaxAttempts      = 3
 
 	defaultAutoMigrateBackoff     = 5 * time.Second
 	defaultAutoMigrateMaxFailures = 3
@@ -133,6 +139,12 @@ func New(deps Deps) Service {
 	}
 	if deps.Options.MaxRunningTasks <= 0 {
 		deps.Options.MaxRunningTasks = defaultMaxRunning
+	}
+	if deps.Options.IssuerMaxRunning <= 0 {
+		deps.Options.IssuerMaxRunning = defaultIssuerMaxRunning
+	}
+	if deps.Options.PriorityAgingAfter <= 0 {
+		deps.Options.PriorityAgingAfter = defaultPriorityAging
 	}
 	if deps.Options.DispatchWorkers <= 0 {
 		deps.Options.DispatchWorkers = defaultWorkers
@@ -392,14 +404,22 @@ func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node, migration
 	}
 	s.mu.Unlock()
 
-	tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: domain.TaskQueued, Limit: 200})
+	now := s.deps.Clock.Now().UTC()
+	tasks, err := s.deps.Store.ListQueuedForClaim(ctx, now, s.deps.Options.PriorityAgingAfter, 200)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.deps.Logger.Warn("scheduler list queued failed", "err", err)
 		}
 		return false
 	}
-	now := s.deps.Clock.Now().UTC()
+	issuerLimit := s.deps.Options.IssuerMaxRunning
+	activeByIssuer, err := s.deps.Store.CountActiveTasksByIssuer(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.deps.Logger.Warn("scheduler count active issuers failed", "err", err)
+		}
+		return false
+	}
 	nodeByID := make(map[domain.NodeID]domain.Node, len(nodes))
 	for _, n := range nodes {
 		nodeByID[n.ID] = n
@@ -417,9 +437,14 @@ func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node, migration
 		if s.skipQueuedForAutoMigration(ctx, t, migrationNow) {
 			continue
 		}
+		if issuerLimit > 0 && activeByIssuer[t.Issuer] >= issuerLimit {
+			s.markQueuedReason(ctx, t, "issuer_max_running")
+			continue
+		}
 		attemptNo := t.Attempts + 1
 		decision, rerr := s.deps.Router.Route(ctx, t, nodes, attemptNo)
 		if errors.Is(rerr, domain.ErrNoCandidate) {
+			s.markQueuedReason(ctx, t, "no_capacity")
 			continue
 		}
 		if rerr != nil || decision.NodeID == "" {
@@ -551,6 +576,30 @@ func (s *scheduler) refreshNodeRunningMetric(id domain.NodeID) {
 	}
 	s.deps.Metrics.Gauge("fleet_node_running", float64(counts[id].Running),
 		map[string]string{"node": string(id)})
+}
+
+// markQueuedReason records why a task is still waiting (§7.6) without changing
+// its queued state. It is a no-op when the reason is already set, so repeated
+// queue ticks do not update the row or append duplicate task.queued events.
+func (s *scheduler) markQueuedReason(ctx context.Context, t domain.Task, reason string) {
+	if t.StateReason == reason {
+		return
+	}
+	now := s.deps.Clock.Now().UTC()
+	payload, _ := json.Marshal(map[string]any{
+		"task_id": string(t.ID), "state": string(domain.TaskQueued), "reason": reason,
+	})
+	_, err := s.deps.Store.UpdateTaskWithEvent(ctx, t.ID, t.Version, func(task *domain.Task) error {
+		if task.State != domain.TaskQueued {
+			return domain.ErrConflict
+		}
+		task.StateReason = reason
+		return nil
+	}, domain.TaskEvent{Type: domain.EventTaskQueued, Payload: payload, CreatedAt: now})
+	if err != nil && !errors.Is(err, domain.ErrConflict) && !errors.Is(err, domain.ErrNotFound) && ctx.Err() == nil {
+		s.deps.Logger.Debug("scheduler mark queued reason failed",
+			"task_id", t.ID, "reason", reason, "err", err)
+	}
 }
 
 func (s *scheduler) expireQueued(ctx context.Context, t domain.Task, now time.Time) {

@@ -97,3 +97,17 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
   `CreateTask`，等 claim 循环确定背压位置后一起实现。
 - **事件保留/截断**：SSE 已支持 cursor，但 `X-Fleet-Replay-Truncated` 需要事件清理
   策略（W-12/W-15）。
+
+## 8. W-27 补记：队列排序、公平背压与原因事件
+
+- scheduler claim 改用 `Store.ListQueuedForClaim`：按有效优先级
+  `priority DESC, created_at ASC, id ASC` 取 `queued` 任务；等待超过 5 分钟
+  临时 +1（最高 10），持久化 `priority` 不变。
+- 配置 `issuer_max_running`（默认 8）经 `scheduler.Options.IssuerMaxRunning`
+  接线；`Store.CountActiveTasksByIssuer` 统计
+  `scheduled/dispatching/running`，达上限的 issuer 任务继续排队并让其他
+  issuer 占用空闲容量。
+- 无候选节点记 `state_reason=no_capacity`，单 issuer 超限记
+  `issuer_max_running`；同一原因只追加一次 `task.queued`（payload 含
+  `reason`），claim 成功清空原因，容量释放 `Wake()` 唤醒。
+- 实现与测试见 [`27-backpressure-fairness-priority.md`](27-backpressure-fairness-priority.md)。

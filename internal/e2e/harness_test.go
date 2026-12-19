@@ -61,6 +61,8 @@ type envOptions struct {
 	fallbackPoll           time.Duration
 	progressThrottle       time.Duration
 	waitTimeout            time.Duration
+	issuerMaxRunning       int
+	priorityAging          time.Duration
 	extraNodes             []registry.NodeSpec
 	wrapDispatcher         func(*store.DB, *results.Service, *scheduler.HTTPDispatcher) scheduler.Dispatcher
 	metrics                obs.Metrics
@@ -189,7 +191,9 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 		Clock: clock.System{}, IDs: id.New(), Metrics: opts.metrics,
 		Options: scheduler.Options{
 			MaxRunningTasks:        16,
+			IssuerMaxRunning:       opts.issuerMaxRunning,
 			DispatchWorkers:        8,
+			PriorityAgingAfter:     opts.priorityAging,
 			DefaultMaxAttempts:     3,
 			LeaseTTL:               2 * time.Second,
 			PollInterval:           opts.poll,

@@ -126,3 +126,11 @@ default_to、是否配置 token，并检查 `token_file` 存在性（不输出 t
 - Prometheus gauge/histogram 语义已由 W-23 规范化（gauge 单值、histogram 累计桶 +
   `+Inf` + `# TYPE` + 标签转义），见
   [`23-prometheus-metrics.md`](23-prometheus-metrics.md)。
+
+## 7. W-27 补记：issuer 公平上限配置
+
+- 顶层配置新增 `issuer_max_running`（默认 8，必须 `> 0`），`config.example.json`
+  同步示例；`coord` 注入 `scheduler.Options.IssuerMaxRunning`，`doctor` 输出
+  `backpressure: max_running=... max_queue=... issuer_max_running=...`。
+- 其余优先级/老化/原因事件实现见
+  [`27-backpressure-fairness-priority.md`](27-backpressure-fairness-priority.md)。

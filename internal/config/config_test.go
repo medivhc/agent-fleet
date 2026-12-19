@@ -360,3 +360,31 @@ func TestPlatoonEnvOverrides(t *testing.T) {
 		t.Fatalf("env override not applied: %+v", cfg.Platoon)
 	}
 }
+
+func TestIssuerMaxRunningConfig(t *testing.T) {
+	if got := Default().IssuerMaxRunning; got != 8 {
+		t.Fatalf("default issuer_max_running = %d, want 8", got)
+	}
+	path := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7421",
+		"data_dir": "`+t.TempDir()+`",
+		"issuer_max_running": 3
+	}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IssuerMaxRunning != 3 {
+		t.Fatalf("issuer_max_running = %d, want 3", cfg.IssuerMaxRunning)
+	}
+	bad := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7421",
+		"data_dir": "`+t.TempDir()+`",
+		"issuer_max_running": 0
+	}`)
+	if _, err := Load(bad); err == nil {
+		t.Fatal("expected issuer_max_running=0 to be rejected")
+	}
+}

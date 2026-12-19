@@ -49,8 +49,9 @@ type Config struct {
 	DataDir      string `json:"data_dir"`
 	APITokenFile string `json:"api_token_file"`
 
-	MaxRunningTasks int `json:"max_running_tasks"`
-	MaxQueue        int `json:"max_queue"`
+	MaxRunningTasks  int `json:"max_running_tasks"`
+	MaxQueue         int `json:"max_queue"`
+	IssuerMaxRunning int `json:"issuer_max_running"`
 
 	LeaseTTL          Duration `json:"lease_ttl"`
 	HeartbeatInterval Duration `json:"heartbeat_interval"`
@@ -220,6 +221,7 @@ func Default() Config {
 		DataDir:            "~/.agent-fleet",
 		MaxRunningTasks:    32,
 		MaxQueue:           1024,
+		IssuerMaxRunning:   8,
 		LeaseTTL:           Duration(30 * time.Second),
 		HeartbeatInterval:  Duration(10 * time.Second),
 		NodeTTL:            Duration(35 * time.Second),
@@ -465,6 +467,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxQueue < 0 {
 		add("max_queue must be >= 0")
+	}
+	if c.IssuerMaxRunning <= 0 {
+		add("issuer_max_running must be > 0")
 	}
 	if c.LeaseTTL.Std() <= 0 {
 		add("lease_ttl must be > 0")
