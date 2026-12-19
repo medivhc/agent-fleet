@@ -62,6 +62,31 @@ type NodeSpec struct {
 	Weight        float64
 }
 
+// NodeAttemptCounts is the active attempt summary persisted for one node.
+type NodeAttemptCounts struct {
+	Running int
+	Queued  int
+}
+
+// ApplyAttemptCounts sets Running/Queued and recomputes Load from
+// MaxConcurrent (§6.4). Load is clamped to [0, 1].
+func (n *Node) ApplyAttemptCounts(c NodeAttemptCounts) {
+	n.Running = c.Running
+	n.Queued = c.Queued
+	if n.MaxConcurrent <= 0 {
+		n.Load = 1
+		return
+	}
+	load := float64(n.Running+n.Queued) / float64(n.MaxConcurrent)
+	if load < 0 {
+		load = 0
+	}
+	if load > 1 {
+		load = 1
+	}
+	n.Load = load
+}
+
 // Heartbeat is the result of one active probe of a node.
 type Heartbeat struct {
 	NodeID    NodeID

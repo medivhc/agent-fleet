@@ -19,6 +19,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
 	"github.com/medivhc/agent-fleet/internal/migration"
+	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/routing"
@@ -62,6 +63,7 @@ type envOptions struct {
 	waitTimeout            time.Duration
 	extraNodes             []registry.NodeSpec
 	wrapDispatcher         func(*store.DB, *results.Service, *scheduler.HTTPDispatcher) scheduler.Dispatcher
+	metrics                obs.Metrics
 }
 
 type env struct {
@@ -108,7 +110,7 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 		t.Fatalf("Migrate: %v", err)
 	}
 	auditRec := audit.New(db, clock.System{})
-	reg := registry.New(registry.Deps{Store: db, Audit: auditRec, Clock: clock.System{}})
+	reg := registry.New(registry.Deps{Store: db, Audit: auditRec, Clock: clock.System{}, Metrics: opts.metrics})
 	factory := runtimeFactory{runtimes: runtimes}
 
 	ids := make([]string, 0, len(runtimes))
@@ -184,7 +186,7 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 	sched := scheduler.New(scheduler.Deps{
 		Store: db, Registry: reg, Router: routing.New(routing.Options{}),
 		Dispatcher: activeDispatcher, Results: resSvc, Runtime: factory, Migrator: migrator, Audit: auditRec,
-		Clock: clock.System{}, IDs: id.New(),
+		Clock: clock.System{}, IDs: id.New(), Metrics: opts.metrics,
 		Options: scheduler.Options{
 			MaxRunningTasks:        16,
 			DispatchWorkers:        8,
@@ -199,6 +201,7 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 	handler := api.New(api.Deps{
 		Store: db, Scheduler: sched, Registry: reg, Results: resSvc, Migrator: migrator,
 		Audit: auditRec, Clock: clock.System{}, IDs: id.New(), Version: "e2e",
+		Metrics: opts.metrics,
 	}).Handler()
 	srv := httptest.NewServer(handler)
 

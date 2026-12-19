@@ -469,7 +469,9 @@ type Node struct {
 }
 ```
 
-- `Running`/`Queued` 由协调者按 `task_attempts` 统计，不依赖 agent-runtime 暴露指标。
+- `Running`/`Queued` 由协调者按 `task_attempts` 统计，不依赖 agent-runtime 暴露指标
+  （W-24 已实现 store 聚合 + registry 快照填充，见
+  [`docs/coordinator/24-node-running-metrics.md`](coordinator/24-node-running-metrics.md)）。
 - `Load = min(1, (Running+Queued)/MaxConcurrent)`；后续可叠加 CPU/内存字段。
 - `Platform` 从 `/v1/version` 的 `goos/goarch`（若返回）或配置推断；不假设存在。
 
@@ -2020,6 +2022,8 @@ fleet_migration_total{mode="logical",result="..."}
 histogram 输出累计有限桶、`le="+Inf"`（等于 `_count`）、`_count`/`_sum` 与
 `# TYPE` 声明，标签值按 Prometheus 规则转义（W-23，见
 [`docs/coordinator/23-prometheus-metrics.md`](coordinator/23-prometheus-metrics.md)）。
+`fleet_node_running{node=...}` 自 W-24 起按持久化活动 attempts 统计真实值，
+同见 [`docs/coordinator/24-node-running-metrics.md`](coordinator/24-node-running-metrics.md)。
 
 ### 12.8 platoon 互通（W-14）
 

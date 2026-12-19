@@ -116,6 +116,52 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestListNodeAttemptCounts(t *testing.T) {
+	ctx := context.Background()
+	db := openTemp(t)
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.UnixMilli(1_700_000_000_000).UTC()
+	for _, id := range []domain.NodeID{"node-a", "node-b"} {
+		if err := db.UpsertNode(ctx, domain.Node{
+			ID: id, Status: domain.NodeHealthy, MaxConcurrent: 4, Weight: 1,
+			LastHeartbeat: now, RegisteredAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range []domain.TaskID{"tsk_1", "tsk_2", "tsk_3"} {
+		if _, _, err := db.CreateTask(ctx, sampleTask(id, now.Add(time.Duration(i)*time.Second)), domain.IdempotencyRecord{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts := []domain.Attempt{
+		{ID: "att_1", TaskID: "tsk_1", Number: 1, NodeID: "node-a", State: domain.AttemptDispatching, IdempotencyKey: "tsk_1:1"},
+		{ID: "att_2", TaskID: "tsk_2", Number: 1, NodeID: "node-a", State: domain.AttemptRunning, IdempotencyKey: "tsk_2:1"},
+		{ID: "att_3", TaskID: "tsk_3", Number: 1, NodeID: "node-a", State: domain.AttemptSucceeded, IdempotencyKey: "tsk_3:1"},
+		{ID: "att_4", TaskID: "tsk_3", Number: 2, NodeID: "node-b", State: domain.AttemptLost, IdempotencyKey: "tsk_3:2"},
+	}
+	for _, a := range attempts {
+		a.CreatedAt = now
+		a.UpdatedAt = now
+		if err := db.CreateAttempt(ctx, a); err != nil {
+			t.Fatalf("CreateAttempt %s: %v", a.ID, err)
+		}
+	}
+
+	counts, err := db.ListNodeAttemptCounts(ctx)
+	if err != nil {
+		t.Fatalf("ListNodeAttemptCounts: %v", err)
+	}
+	if got := counts["node-a"].Running; got != 2 {
+		t.Fatalf("node-a running = %d, want 2 (dispatching+running): %+v", got, counts)
+	}
+	if _, exists := counts["node-b"]; exists {
+		t.Fatalf("node-b has no active attempts, got %+v", counts["node-b"])
+	}
+}
+
 func TestUpdateNodeHealth(t *testing.T) {
 	ctx := context.Background()
 	db := openTemp(t)

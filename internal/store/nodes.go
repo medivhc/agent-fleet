@@ -96,6 +96,46 @@ func (d *DB) ListNodes(ctx context.Context) ([]domain.Node, error) {
 	return out, nil
 }
 
+// ListNodeAttemptCounts aggregates active (dispatching/running) attempts by
+// node. It backs the node Running figure, Load calculation and the
+// fleet_node_running gauge (§6.4). Nodes without active attempts are omitted.
+func (d *DB) ListNodeAttemptCounts(ctx context.Context) (map[domain.NodeID]domain.NodeAttemptCounts, error) {
+	rows, err := d.read.QueryContext(ctx, `
+SELECT node_id, state, COUNT(*)
+FROM task_attempts
+WHERE state IN (?, ?)
+GROUP BY node_id, state`,
+		string(domain.AttemptDispatching), string(domain.AttemptRunning),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store.ListNodeAttemptCounts: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[domain.NodeID]domain.NodeAttemptCounts)
+	for rows.Next() {
+		var (
+			nodeID string
+			state  string
+			count  int
+		)
+		if err := rows.Scan(&nodeID, &state, &count); err != nil {
+			return nil, fmt.Errorf("store.ListNodeAttemptCounts: scan: %w", err)
+		}
+		id := domain.NodeID(nodeID)
+		c := out[id]
+		switch domain.AttemptState(state) {
+		case domain.AttemptDispatching, domain.AttemptRunning:
+			c.Running += count
+		}
+		out[id] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ListNodeAttemptCounts: %w", err)
+	}
+	return out, nil
+}
+
 // UpdateNodeHealth persists the result of one probe. LastHeartbeat only
 // advances when the caller supplies a newer value, which the registry does on
 // success and leaves unchanged on failure.

@@ -21,6 +21,7 @@ type Store interface {
 	UpsertNode(ctx context.Context, n domain.Node) error
 	GetNode(ctx context.Context, id domain.NodeID) (domain.Node, error)
 	ListNodes(ctx context.Context) ([]domain.Node, error)
+	ListNodeAttemptCounts(ctx context.Context) (map[domain.NodeID]domain.NodeAttemptCounts, error)
 	UpdateNodeHealth(ctx context.Context, id domain.NodeID, h domain.NodeHealth) error
 
 	// tasks / attempts

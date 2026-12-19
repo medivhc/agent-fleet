@@ -1,14 +1,17 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/domain"
+	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/store"
 	"github.com/medivhc/agent-fleet/internal/testutil"
 )
@@ -295,6 +298,87 @@ func TestUnknownNode(t *testing.T) {
 	}
 	if err := reg.Mark(ctx, "missing", domain.NodeDraining, ""); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("Mark err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSnapshotComputesRunningAndLoad(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewDB(t)
+	clk := testutil.NewFakeClock(time.Unix(1_700_000_000, 0).UTC())
+	reg := New(Deps{Store: db, Clock: clk})
+	if _, err := reg.Register(ctx, nodeSpec("node-a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Register(ctx, nodeSpec("node-b")); err != nil {
+		t.Fatal(err)
+	}
+	now := clk.Now()
+	for i, id := range []domain.TaskID{"tsk_1", "tsk_2", "tsk_3"} {
+		task := domain.Task{
+			ID: id, RootID: id, Goal: "g", State: domain.TaskQueued,
+			MaxAttempts: 3, ResultFormat: "text", Aggregation: "none",
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+		if _, _, err := db.CreateTask(ctx, task, domain.IdempotencyRecord{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts := []domain.Attempt{
+		{ID: "att_1", TaskID: "tsk_1", Number: 1, NodeID: "node-a", State: domain.AttemptDispatching, IdempotencyKey: "tsk_1:1"},
+		{ID: "att_2", TaskID: "tsk_2", Number: 1, NodeID: "node-a", State: domain.AttemptRunning, IdempotencyKey: "tsk_2:1"},
+		{ID: "att_3", TaskID: "tsk_3", Number: 1, NodeID: "node-b", State: domain.AttemptSucceeded, IdempotencyKey: "tsk_3:1"},
+	}
+	for _, a := range attempts {
+		a.CreatedAt, a.UpdatedAt = now, now
+		if err := db.CreateAttempt(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	nodes, err := reg.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[domain.NodeID]domain.Node{}
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	a := byID["node-a"]
+	if a.Running != 2 || a.Queued != 0 || a.Load != 0.5 {
+		t.Fatalf("node-a counts = running %d queued %d load %v, want 2/0/0.5", a.Running, a.Queued, a.Load)
+	}
+	b := byID["node-b"]
+	if b.Running != 0 || b.Load != 0 {
+		t.Fatalf("node-b counts = running %d load %v, want 0/0", b.Running, b.Load)
+	}
+}
+
+func TestRegistryMetricsPublishWithoutAudit(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewDB(t)
+	clk := testutil.NewFakeClock(time.Unix(1_700_000_000, 0).UTC())
+	metrics := obs.NewPrometheusMetrics()
+	reg := New(Deps{Store: db, Clock: clk, Metrics: metrics})
+	n, err := reg.Register(ctx, nodeSpec("node-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	render := func() string {
+		var buf bytes.Buffer
+		metrics.Render(&buf)
+		return buf.String()
+	}
+	if out := render(); !strings.Contains(out, `fleet_node_healthy{node="node-a"} 1`) {
+		t.Fatalf("healthy gauge missing after heartbeat without audit:\n%s", out)
+	}
+	if err := reg.Mark(ctx, n.ID, domain.NodeDraining, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	if out := render(); !strings.Contains(out, `fleet_node_healthy{node="node-a"} 0`) {
+		t.Fatalf("healthy gauge not cleared after drain:\n%s", out)
 	}
 }
 
