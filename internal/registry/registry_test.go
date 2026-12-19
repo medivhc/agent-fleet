@@ -437,3 +437,180 @@ func TestRegistryAuditsLifecycleTransitions(t *testing.T) {
 		t.Fatalf("verify = %+v err=%v", res, err)
 	}
 }
+
+func TestDispatchFailureCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+	base := time.UnixMilli(1_700_000_000_000).UTC()
+	db := testutil.NewDB(t)
+	clk := testutil.NewFakeClock(base)
+	rec := audit.New(db, clk)
+	reg := New(Deps{
+		Store: db, Audit: rec, Clock: clk,
+		DegradeThreshold: 3, QuarantineThreshold: 5,
+	})
+	recorder, ok := reg.(DispatchRecorder)
+	if !ok {
+		t.Fatal("registry does not implement DispatchRecorder")
+	}
+	n, err := reg.Register(ctx, nodeSpec("node-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() domain.Node {
+		t.Helper()
+		nodes, err := reg.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return nodes[0]
+	}
+
+	// Business/provider failures never touch the circuit breaker.
+	clk.Advance(time.Second)
+	if err := recorder.RecordDispatchFailure(ctx, n.ID, "provider_overloaded", "busy"); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got.Status != domain.NodeHealthy || got.DispatchFailures != 0 || got.FailureCount != 0 {
+		t.Fatalf("business failure counted: %+v", got)
+	}
+
+	// Two infra failures keep healthy; third promotes to degraded.
+	for i := 1; i <= 2; i++ {
+		clk.Advance(time.Second)
+		if err := recorder.RecordDispatchFailure(ctx, n.ID, "unavailable", "503"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := snapshot(); got.Status != domain.NodeHealthy || got.DispatchFailures != 2 || got.FailureCount != 2 {
+		t.Fatalf("after 2 failures = %+v", got)
+	}
+	clk.Advance(time.Second)
+	if err := recorder.RecordDispatchFailure(ctx, n.ID, "unavailable", "503"); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got.Status != domain.NodeDegraded || got.DispatchFailures != 3 {
+		t.Fatalf("after 3 failures = %+v", got)
+	}
+
+	// A successful health probe does not erase dispatch breaker history.
+	clk.Advance(time.Second)
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got.Status != domain.NodeDegraded || got.DispatchFailures != 3 || got.FailureCount != 0 {
+		t.Fatalf("probe healed dispatch breaker: %+v", got)
+	}
+
+	// A successful dispatch resets a degraded node back to healthy.
+	if err := recorder.RecordDispatchSuccess(ctx, n.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got.Status != domain.NodeHealthy || got.DispatchFailures != 0 || got.FailureCount != 0 {
+		t.Fatalf("dispatch success did not recover = %+v", got)
+	}
+
+	// Five consecutive failures quarantine and persist a cooldown; a later
+	// success cannot auto-resume a quarantined node, but operator resume clears
+	// the counters and the next probe restores healthy.
+	for i := 1; i <= 5; i++ {
+		clk.Advance(time.Second)
+		if err := recorder.RecordDispatchFailure(ctx, n.ID, "node_unreachable", "dial"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := snapshot()
+	if got.Status != domain.NodeQuarantined || got.DispatchFailures != 5 || got.CooldownUntil == nil {
+		t.Fatalf("after 5 failures = %+v", got)
+	}
+	if err := recorder.RecordDispatchSuccess(ctx, n.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got.Status != domain.NodeQuarantined {
+		t.Fatalf("quarantined auto-recovered: %+v", got)
+	}
+	clk.Advance(time.Second)
+	if err := reg.Mark(ctx, n.ID, domain.NodePending, "operator resume"); err != nil {
+		t.Fatal(err)
+	}
+	got = snapshot()
+	if got.Status != domain.NodePending || got.DispatchFailures != 0 || got.FailureCount != 0 || got.CooldownUntil != nil {
+		t.Fatalf("resume did not clear breaker = %+v", got)
+	}
+	clk.Advance(time.Second)
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got.Status != domain.NodeHealthy {
+		t.Fatalf("after resume probe = %+v", got)
+	}
+
+	events, _, err := rec.List(ctx, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := map[string]int{}
+	for _, ev := range events {
+		actions[ev.Action]++
+	}
+	if actions["node.quarantined"] == 0 || actions["node.degraded"] == 0 || actions["node.healthy"] == 0 {
+		t.Fatalf("audit actions = %+v", actions)
+	}
+}
+
+func TestDispatchAuthFailureQuarantinesImmediately(t *testing.T) {
+	ctx := context.Background()
+	base := time.UnixMilli(1_700_000_000_000).UTC()
+	reg, clk, _ := newTestRegistry(t, base)
+	recorder := reg.(DispatchRecorder)
+	n, err := reg.Register(ctx, nodeSpec("node-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.RecordDispatchFailure(ctx, n.ID, "node_auth", "401 unauthorized"); err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := reg.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := nodes[0]
+	if got.Status != domain.NodeQuarantined || got.DispatchFailures != 1 || got.CooldownUntil == nil {
+		t.Fatalf("auth failure = %+v", got)
+	}
+}
+
+func TestDispatchFailureConcurrentIncrement(t *testing.T) {
+	ctx := context.Background()
+	base := time.UnixMilli(1_700_000_000_000).UTC()
+	reg, clk, _ := newTestRegistry(t, base)
+	recorder := reg.(DispatchRecorder)
+	n, err := reg.Register(ctx, nodeSpec("node-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		go func() { done <- recorder.RecordDispatchFailure(ctx, n.ID, "internal_error", "500") }()
+	}
+	for i := 0; i < 5; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodes, err := reg.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := nodes[0]; got.DispatchFailures != 5 || got.Status != domain.NodeQuarantined {
+		t.Fatalf("concurrent failures = %+v", got)
+	}
+}

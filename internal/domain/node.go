@@ -30,25 +30,26 @@ const (
 // itself is not required to expose metrics. TokenRef is a configuration
 // reference (never the token value) and is never serialized.
 type Node struct {
-	ID            NodeID            `json:"id"`
-	Endpoint      string            `json:"endpoint"`
-	Status        NodeStatus        `json:"status"`
-	Version       string            `json:"version,omitempty"`
-	Platform      string            `json:"platform,omitempty"` // linux/amd64
-	Capabilities  map[string]string `json:"capabilities"`
-	Labels        map[string]string `json:"labels"`
-	MaxConcurrent int               `json:"max_concurrent"`
-	Weight        float64           `json:"weight"`
-	Running       int               `json:"running"`
-	Queued        int               `json:"queued"`
-	Load          float64           `json:"load"`       // 0..1, computed by the coordinator
-	LatencyMS     float64           `json:"latency_ms"` // EWMA
-	FailureCount  int               `json:"failure_count"`
-	CooldownUntil *time.Time        `json:"cooldown_until,omitempty"`
-	LastHeartbeat time.Time         `json:"last_heartbeat"`
-	RegisteredAt  time.Time         `json:"registered_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
-	TokenRef      string            `json:"-"` // configuration reference only
+	ID               NodeID            `json:"id"`
+	Endpoint         string            `json:"endpoint"`
+	Status           NodeStatus        `json:"status"`
+	Version          string            `json:"version,omitempty"`
+	Platform         string            `json:"platform,omitempty"` // linux/amd64
+	Capabilities     map[string]string `json:"capabilities"`
+	Labels           map[string]string `json:"labels"`
+	MaxConcurrent    int               `json:"max_concurrent"`
+	Weight           float64           `json:"weight"`
+	Running          int               `json:"running"`
+	Queued           int               `json:"queued"`
+	Load             float64           `json:"load"`       // 0..1, computed by the coordinator
+	LatencyMS        float64           `json:"latency_ms"` // EWMA
+	FailureCount     int               `json:"failure_count"`
+	DispatchFailures int               `json:"dispatch_failures"`
+	CooldownUntil    *time.Time        `json:"cooldown_until,omitempty"`
+	LastHeartbeat    time.Time         `json:"last_heartbeat"`
+	RegisteredAt     time.Time         `json:"registered_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+	TokenRef         string            `json:"-"` // configuration reference only
 }
 
 // NodeSpec is the static registration input from config or discovery.
@@ -103,12 +104,13 @@ type Heartbeat struct {
 // row was written and is used for updated_at. Keeping them separate is what
 // lets a run of failed probes age a node out without pretending it was seen.
 type NodeHealth struct {
-	Status        NodeStatus
-	Version       string
-	Platform      string
-	LatencyMS     float64
-	FailureCount  int
-	CooldownUntil *time.Time
-	LastHeartbeat time.Time
-	At            time.Time
+	Status           NodeStatus
+	Version          string
+	Platform         string
+	LatencyMS        float64
+	FailureCount     int
+	DispatchFailures int
+	CooldownUntil    *time.Time
+	LastHeartbeat    time.Time
+	At               time.Time
 }

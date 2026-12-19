@@ -76,3 +76,13 @@ quarantined ──probe ok──▶ quarantined（需人工 resume）
 - 协调者进程锁已由 W-15 补齐（`internal/coordlock`）；`coordinator_lease` 与
   HTTP API 鉴权已在 W-16 接入（见 `docs/coordinator/16-security-audit.md`）。
 - 动态注册（V2）与 nexus 发现实现（V2）。
+
+## 7. W-26 补记：派发失败熔断
+
+- `nodes.dispatch_failures` 独立持久化连续派发基础设施失败，避免健康探测刷新
+  清空熔断历史；连续 3 次基础设施失败（连接/5xx/超时等）转 `degraded`，5 次或
+  `node_auth` 转 `quarantined` 并设置指数退避冷却；业务/provider 失败不计入。
+- 派发成功清零计数并把 `degraded` 恢复为 `healthy`，但不自动解除 `quarantined`；
+  人工 resume（`pending`）清零失败计数与冷却，下一次健康探测恢复。
+- 调度器派发与对账终态上报接入 `registry.DispatchRecorder`；实现与测试见
+  [`26-node-circuit-breaker.md`](26-node-circuit-breaker.md)。

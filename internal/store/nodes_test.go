@@ -20,25 +20,26 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 	base := time.UnixMilli(1_700_000_000_000).UTC()
 	cooldown := base.Add(30 * time.Second)
 	n := domain.Node{
-		ID:            "node-a",
-		Endpoint:      "http://node-a.internal:7419",
-		Status:        domain.NodePending,
-		Version:       "1.2.3",
-		Platform:      "linux/amd64",
-		Capabilities:  map[string]string{"os": "linux", "arch": "amd64"},
-		Labels:        map[string]string{"tier": "fast"},
-		MaxConcurrent: 4,
-		Weight:        2.5,
-		Running:       1,
-		Queued:        2,
-		Load:          0.75,
-		LatencyMS:     12.5,
-		FailureCount:  0,
-		CooldownUntil: &cooldown,
-		LastHeartbeat: base,
-		RegisteredAt:  base,
-		UpdatedAt:     base,
-		TokenRef:      "node-a",
+		ID:               "node-a",
+		Endpoint:         "http://node-a.internal:7419",
+		Status:           domain.NodePending,
+		Version:          "1.2.3",
+		Platform:         "linux/amd64",
+		Capabilities:     map[string]string{"os": "linux", "arch": "amd64"},
+		Labels:           map[string]string{"tier": "fast"},
+		MaxConcurrent:    4,
+		Weight:           2.5,
+		Running:          1,
+		Queued:           2,
+		Load:             0.75,
+		LatencyMS:        12.5,
+		FailureCount:     2,
+		DispatchFailures: 3,
+		CooldownUntil:    &cooldown,
+		LastHeartbeat:    base,
+		RegisteredAt:     base,
+		UpdatedAt:        base,
+		TokenRef:         "node-a",
 	}
 	if err := db.UpsertNode(ctx, n); err != nil {
 		t.Fatalf("UpsertNode: %v", err)
@@ -62,6 +63,9 @@ func TestNodeRepositoryRoundTrip(t *testing.T) {
 	}
 	if got.CooldownUntil == nil || !got.CooldownUntil.Equal(cooldown) {
 		t.Fatalf("cooldown = %v, want %v", got.CooldownUntil, cooldown)
+	}
+	if got.FailureCount != 2 || got.DispatchFailures != 3 {
+		t.Fatalf("failure counters = %d/%d, want 2/3", got.FailureCount, got.DispatchFailures)
 	}
 	if !got.LastHeartbeat.Equal(base) || !got.RegisteredAt.Equal(base) || !got.UpdatedAt.Equal(base) {
 		t.Fatalf("timestamps = %v / %v / %v", got.LastHeartbeat, got.RegisteredAt, got.UpdatedAt)
@@ -189,14 +193,15 @@ func TestUpdateNodeHealth(t *testing.T) {
 
 	at := base.Add(time.Minute)
 	if err := db.UpdateNodeHealth(ctx, n.ID, domain.NodeHealth{
-		Status:        domain.NodeHealthy,
-		Version:       "2.0.0",
-		Platform:      "linux/arm64",
-		LatencyMS:     42.5,
-		FailureCount:  2,
-		CooldownUntil: nil,
-		LastHeartbeat: at,
-		At:            at,
+		Status:           domain.NodeHealthy,
+		Version:          "2.0.0",
+		Platform:         "linux/arm64",
+		LatencyMS:        42.5,
+		FailureCount:     2,
+		DispatchFailures: 4,
+		CooldownUntil:    nil,
+		LastHeartbeat:    at,
+		At:               at,
 	}); err != nil {
 		t.Fatalf("UpdateNodeHealth: %v", err)
 	}
@@ -208,8 +213,8 @@ func TestUpdateNodeHealth(t *testing.T) {
 	if got.Status != domain.NodeHealthy || got.Version != "2.0.0" || got.Platform != "linux/arm64" {
 		t.Fatalf("node = %+v", got)
 	}
-	if got.LatencyMS != 42.5 || got.FailureCount != 2 {
-		t.Fatalf("metrics = %v / %d", got.LatencyMS, got.FailureCount)
+	if got.LatencyMS != 42.5 || got.FailureCount != 2 || got.DispatchFailures != 4 {
+		t.Fatalf("metrics = %v / %d / %d", got.LatencyMS, got.FailureCount, got.DispatchFailures)
 	}
 	if got.CooldownUntil != nil {
 		t.Fatalf("cooldown should be cleared, got %v", got.CooldownUntil)

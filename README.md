@@ -78,3 +78,11 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 [`docs/coordinator/23-prometheus-metrics.md`](docs/coordinator/23-prometheus-metrics.md)、
 [`docs/coordinator/24-node-running-metrics.md`](docs/coordinator/24-node-running-metrics.md) 与
 [`docs/coordinator/25-infra-budget-retry-routing.md`](docs/coordinator/25-infra-budget-retry-routing.md)。
+
+## W-26 补记
+
+W-26 节点熔断联动已完成：新增持久化 `nodes.dispatch_failures` 连续派发基础设施
+失败计数；连续失败 3 次转 `degraded`、5 次或 `node_auth` 转 `quarantined`（业务
+provider 失败不计入），派发成功恢复降级状态，人工 resume 清零计数与冷却；调度器
+派发/对账终态接线到 `registry.DispatchRecorder`。实现说明见
+[`docs/coordinator/26-node-circuit-breaker.md`](docs/coordinator/26-node-circuit-breaker.md)。
