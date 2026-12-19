@@ -7,9 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"time"
-
-	"github.com/medivhc/agent-fleet/internal/domain"
 
 	_ "modernc.org/sqlite" // pure-Go driver; CGO_ENABLED=0 must keep working
 )
@@ -85,9 +82,5 @@ func (d *DB) Close() error {
 	return first
 }
 
-// >>> W-12/W-13 TODO: claim transactions. Node, task, attempt and migration
-// repositories live in nodes.go, tasks.go, task_ops.go, attempts.go, migrations.go.
-
-func (d *DB) ClaimRunnable(context.Context, time.Time, int, string, time.Duration) ([]domain.Claim, error) {
-	return nil, fmt.Errorf("store.ClaimRunnable: %w", domain.ErrNotImplemented)
-}
+// ClaimTask lives in claim.go: the scheduler selects a node with routing and
+// then claims the task, attempt and task.routed event in one transaction.

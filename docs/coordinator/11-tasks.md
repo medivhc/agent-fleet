@@ -82,12 +82,10 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
 
 ## 7. 未完成 / 后续
 
-- **自动路由与 claim 循环**：`scheduler.Start/Enqueue` 仍返回 `ErrNotImplemented`，
-  `Store.ClaimRunnable` 仍是显式 stub。设计中的 claim 事务要同时创建 attempt 并写
-  `task.routed`，与 W-12 的 dispatch/lease/CAS 强耦合，因此留到 W-12 一起实现，
-  避免先落下与派发不一致的半套 claim 语义。
-- **runtime 取消**：`CancelTask` 只落库并把 active attempt 标 `lost`；调用
-  `POST /v1/sessions/{id}/cancel` 属于 W-12 派发器。
+- **自动路由与 claim 循环**：W-15 已实现 `Store.ClaimTask` 原子事务与
+  `scheduler` claim/dispatch/reconcile 循环；API 创建任务后自动唤醒调度。
+- **runtime 取消**：W-15 的 `Scheduler.Cancel` 在递归落库取消后对 active session
+  调用 runtime `POST /cancel`；`CancelTask` 仍保持纯存储语义。
 - **HTTP 认证**：仍只有 loopback 允许启动 `coord`；bearer token 与
   `X-Request-ID` 中间件留待认证工作项（W-10 已记录）。
 - **队列上限**：`queue_full` 错误路径已在 API 映射，但 `MaxQueue` 计数尚未接入

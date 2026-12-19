@@ -113,8 +113,9 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
 
 ## 7. 未完成 / 后续
 
-- **派发与 SSE 对账**：`scheduler` claim/dispatch worker、runtime SSE 订阅、
-  `GET /messages` 最终消息拉取仍未实现；本工作项从“节点已回报结果”开始。
+- **派发与对账**：W-15 已实现 `scheduler` claim/dispatch worker、turn 轮询对账、
+  `GET /messages` 最终消息拉取与 usage 提取；dispatcher 的 runtime SSE 订阅仍未接入
+  （客户端 `Events` 已实现并测试）。
 - **基础设施失败预算**：`infra_failures`/`max_infra_failures` 尚未单独计数。
 - **节点熔断联动**：结果服务只处理任务重试；把基础设施失败计入节点
   `degraded/quarantined` 需要 dispatch worker 接线。

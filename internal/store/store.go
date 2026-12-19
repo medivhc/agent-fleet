@@ -1,7 +1,5 @@
 // Package store is the only persistence entry point. Business modules never
-// issue SQL directly; they call Store. The SQLite implementation lands here in
-// W-10/W-11; W-02 only wires open/migrate/close and leaves repositories as
-// explicit TODO stubs.
+// issue SQL directly; they call the SQLite-backed Store implementation.
 package store
 
 import (
@@ -31,7 +29,7 @@ type Store interface {
 	ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Task, string, error)
 	CancelTask(ctx context.Context, id domain.TaskID, actor string) (int, error)
 	RetryTask(ctx context.Context, id domain.TaskID, actor string) (domain.Task, error)
-	ClaimRunnable(ctx context.Context, now time.Time, limit int, owner string, ttl time.Duration) ([]domain.Claim, error)
+	ClaimTask(ctx context.Context, taskID domain.TaskID, nodeID domain.NodeID, attempt domain.Attempt, owner string, ttl time.Duration, routePayload []byte, now time.Time) (domain.Claim, error)
 	UpdateTask(ctx context.Context, id domain.TaskID, expectVersion int64, fn func(*domain.Task) error) error
 	UpdateTaskWithEvent(ctx context.Context, id domain.TaskID, expectVersion int64, fn func(*domain.Task) error, event domain.TaskEvent) (domain.Task, error)
 	CreateAttempt(ctx context.Context, a domain.Attempt) error

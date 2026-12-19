@@ -131,9 +131,9 @@ fleet 内部任务状态到 platoon 状态的投影：
 
 ## 5. 未完成 / 后续
 
-- **调度器接线**：与 W-02 的 runtime 派发相同，`scheduler` claim/dispatch
-  worker 尚未实现；platoon adapter 已提供 `Dispatch/Reconcile/Wait/Cancel`
-  供后续接线，因此 `coord` 启动装配暂未注入 platoon 客户端配置。
-- **配置项**：platoon base URL/token 配置与环境变量映射留给调度接线/部署配置
-  （避免在未接线时引入未使用字段）。
+- **调度器通用链路**：W-15 已实现 `scheduler` 的 claim/dispatch/reconcile 循环与
+  agent-runtime 派发器；`internal/runtime/platoon` 的 `Adapter` 仍以库形式提供
+  `Dispatch/Reconcile/Wait/Cancel`。
+- **配置项**：`config` 尚未暴露 platoon base URL/token，`coord` 启动装配暂未注入
+  platoon 客户端；因此当前 platoon 互通由适配器/API/e2e 测试覆盖。
 - **webhook/回调**：按 MVP 范围不做，platoon 侧仍轮询 fleet 精简视图。
