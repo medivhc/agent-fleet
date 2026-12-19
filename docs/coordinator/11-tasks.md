@@ -26,8 +26,10 @@
   只跳过 `succeeded/failed/cancelled`；`awaiting_human` 仍可取消。
   `dispatching/running` attempt 直接置 `lost`；runtime 侧取消由 W-12 派发器负责。
 - `RetryTask` 仅接受 `failed/awaiting_human`，回到 `queued`、清 error/result/
-  session/lease；attempt 预算耗尽时把 `max_attempts` 提升到 `attempts+1`，
-  保持 `attempt_no` 单调且不撞 `UNIQUE(task_id, attempt_no)`。
+  session/lease 并重置 `infra_failures=0`；attempt 预算耗尽时把 `max_attempts`
+  提升到 `attempts+1`，保持 `attempt_no` 单调且不撞 `UNIQUE(task_id, attempt_no)`。
+- 任务持久化 `infra_failures`/`max_infra_failures`（默认 0/5）；创建 API 可选
+  `max_infra_failures >= 1`，任务视图返回两字段。
 - 列表分页使用 `(created_at, id)` 游标，`after` 不存在返回 `domain.ErrNotFound`。
 
 ## 3. 路由
@@ -44,7 +46,9 @@
 
 能力值按逗号拆分为集合；Required 的 `*` 只要求 key 存在。会话亲和仅在
 `runtime_session_id` + `assigned_node` 同时存在且未设置 `metadata.new_session=true`
-时生效；`metadata.zone` 命中 node `labels.zone` 得 0.5。
+时生效；`metadata.zone` 命中 node `labels.zone` 得 0.5。重试时若
+`task.LastError.NodeID` 有值，在其他合格候选存在时软避让其刚失败的节点，唯一
+候选仍回退使用（W-25）。
 
 ## 4. HTTP API
 

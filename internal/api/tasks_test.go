@@ -242,6 +242,41 @@ func TestCreateTaskParentValidation(t *testing.T) {
 	}
 }
 
+func TestCreateTaskInfraFailureBudget(t *testing.T) {
+	srv, _ := newTaskServer(t)
+
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("default status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	view := decode[taskDetailResponse](t, rec).Task
+	if view.InfraFailures != 0 || view.MaxInfraFailures != domain.DefaultMaxInfraFailures {
+		t.Fatalf("default infra fields = %+v", view)
+	}
+
+	custom := `{"goal":"infra budget","max_attempts":10,"max_infra_failures":2}`
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks", custom, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("custom status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created = decode[taskCreatedResponse](t, rec)
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	view = decode[taskDetailResponse](t, rec).Task
+	if view.MaxAttempts != 10 || view.MaxInfraFailures != 2 || view.InfraFailures != 0 {
+		t.Fatalf("custom infra fields = %+v", view)
+	}
+
+	bad := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"bad","max_infra_failures":0}`, nil)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid max_infra_failures status = %d body = %s", bad.Code, bad.Body.String())
+	}
+}
+
 func TestReportAttemptResult(t *testing.T) {
 	srv, db := newTaskServer(t)
 	ctx := context.Background()

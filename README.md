@@ -8,7 +8,7 @@ W-13 会话迁移/续跑 + W-14 platoon 互通 + W-15 e2e/跨平台 + W-16 控�
 W-17 可观测性/健康检查 + W-18 自动逻辑迁移 + W-19 派发器 SSE 流式订阅 +
 W-20 运行时配置接线 + W-21 混合执行器与 platoon 虚拟节点路由 +
 W-22 多 platoon 上游与虚拟节点池路由 + W-23 Prometheus 指标语义与直方图规范化 +
-W-24 节点运行计数/负载与 fleet_node_running 指标已完成：
+W-25 基础设施失败预算与重试路由加固已完成：
 包布局、领域类型与接口、
 SQLite 迁移、节点 Repository、Registry 状态机（pending/healthy/degraded/draining/offline/quarantined）、
 主动探测、静态发现、节点 API、任务 CRUD/幂等/取消/重试/事件流、纯路由选择器、
@@ -33,9 +33,12 @@ messages 补齐、定期 `GetTurn` 与无 SSE 时轮询兜底），以及 dispat
 每个上游独立 endpoint/token/default_to/timeout/poll 与虚拟节点，按能力池路由并
 由 `NodeDispatcher` 对账/取消到对应上游；以及 Prometheus 指标语义规范化：
 counter/gauge/histogram 分离渲染（gauge 为单值）、直方图累计有限桶 +
-`le="+Inf"`/sum/count、`# TYPE` 声明与标签转义；以及节点运行计数真实化：
+`le="+Inf"`/sum/count、`# TYPE` 声明与标签转义；节点运行计数真实化：
 按持久化 `task_attempts` 统计节点 `running/load` 并输出 `fleet_node_running`，
-`/v1/nodes` 返回真实负载，同一 claim 批次遵守 `max_concurrent`。
+`/v1/nodes` 返回真实负载，同一 claim 批次遵守 `max_concurrent`；以及任务级
+基础设施失败预算：`infra_failures`/`max_infra_failures` 持久化计数与
+`infra_exhausted` 收敛（尊重 `on_exhausted=human`，人工 retry 重置），重试路由
+软避让刚失败节点并在 `session_not_found`/节点失联时失效旧 session。
 
 仍需后续工作项补齐的部分包括：物理迁移（workspace/runtime session）、
 真机 Termux 回归。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准，
@@ -72,5 +75,6 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 [`docs/coordinator/20-runtime-config.md`](docs/coordinator/20-runtime-config.md)、
 [`docs/coordinator/21-hybrid-platoon-routing.md`](docs/coordinator/21-hybrid-platoon-routing.md)、
 [`docs/coordinator/22-multi-platoon-upstreams.md`](docs/coordinator/22-multi-platoon-upstreams.md)、
-[`docs/coordinator/23-prometheus-metrics.md`](docs/coordinator/23-prometheus-metrics.md) 与
-[`docs/coordinator/24-node-running-metrics.md`](docs/coordinator/24-node-running-metrics.md)。
+[`docs/coordinator/23-prometheus-metrics.md`](docs/coordinator/23-prometheus-metrics.md)、
+[`docs/coordinator/24-node-running-metrics.md`](docs/coordinator/24-node-running-metrics.md) 与
+[`docs/coordinator/25-infra-budget-retry-routing.md`](docs/coordinator/25-infra-budget-retry-routing.md)。

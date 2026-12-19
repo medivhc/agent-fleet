@@ -315,14 +315,14 @@ func (s *Service) evaluateParent(ctx context.Context, parentID domain.TaskID, de
 		return s.walkUp(ctx, updated, depth)
 	case domain.TaskAwaitingHuman:
 		res.Status = domain.ResultFailed
-		updated, err := s.finalizeAwaiting(ctx, parent, attempts, res, taskErr, now)
+		updated, err := s.finalizeAwaiting(ctx, parent, attempts, res, taskErr, now, parent.InfraFailures)
 		if err != nil {
 			return domain.Task{}, err
 		}
 		return s.walkUp(ctx, updated, depth)
 	default:
 		res.Status = domain.ResultFailed
-		updated, err := s.finalizeFailed(ctx, parent, attempts, res, taskErr, now)
+		updated, err := s.finalizeFailed(ctx, parent, attempts, res, taskErr, now, parent.InfraFailures)
 		if err != nil {
 			return domain.Task{}, err
 		}
@@ -373,7 +373,7 @@ func (s *Service) aggregateTask(ctx context.Context, taskID domain.TaskID, attem
 			}
 			if childState != domain.TaskSucceeded {
 				res.Status = domain.ResultFailed
-				return s.finalizeFailed(ctx, t, attempts, res, childErr, now)
+				return s.finalizeFailed(ctx, t, attempts, res, childErr, now, t.InfraFailures)
 			}
 		}
 		res.Status = domain.ResultSucceeded
@@ -384,8 +384,29 @@ func (s *Service) aggregateTask(ctx context.Context, taskID domain.TaskID, attem
 	if attemptErr == nil {
 		attemptErr = &domain.TaskError{Code: "attempt_failed", Message: "attempt failed", Retryable: false}
 	}
+	infraFailures := t.InfraFailures
+	infraFailure := attemptErr.Retryable && domain.IsInfraFailureCode(attemptErr.Code)
+	if infraFailure {
+		infraFailures++
+	}
+	maxInfra := maxInfraFailures(t)
+	if infraFailure && infraFailures >= maxInfra {
+		exhausted := &domain.TaskError{
+			Code: "infra_exhausted",
+			Message: fmt.Sprintf("infrastructure failure budget exhausted (%d/%d): %s",
+				infraFailures, maxInfra, attemptErr.Message),
+			Retryable: false,
+			NodeID:    attemptErr.NodeID,
+			Attempt:   attemptErr.Attempt,
+		}
+		res.Status = domain.ResultFailed
+		if t.Metadata["on_exhausted"] == "human" {
+			return s.finalizeAwaiting(ctx, t, attempts, res, exhausted, now, infraFailures)
+		}
+		return s.finalizeFailed(ctx, t, attempts, res, exhausted, now, infraFailures)
+	}
 	if s.shouldRetry(t, attemptErr, now) {
-		return s.scheduleRetry(ctx, t, attempts, attemptErr, now)
+		return s.scheduleRetry(ctx, t, attempts, attemptErr, now, infraFailures)
 	}
 	if attemptErr.Retryable {
 		attemptErr.Code = "attempts_exhausted"
@@ -394,10 +415,10 @@ func (s *Service) aggregateTask(ctx context.Context, taskID domain.TaskID, attem
 	}
 	if t.Metadata["on_exhausted"] == "human" {
 		res.Status = domain.ResultFailed
-		return s.finalizeAwaiting(ctx, t, attempts, res, attemptErr, now)
+		return s.finalizeAwaiting(ctx, t, attempts, res, attemptErr, now, infraFailures)
 	}
 	res.Status = domain.ResultFailed
-	return s.finalizeFailed(ctx, t, attempts, res, attemptErr, now)
+	return s.finalizeFailed(ctx, t, attempts, res, attemptErr, now, infraFailures)
 }
 
 func (s *Service) startAggregating(ctx context.Context, t domain.Task, now time.Time) (domain.Task, error) {
@@ -468,7 +489,7 @@ func (s *Service) finalizeSuccess(ctx context.Context, t domain.Task, attempts [
 	})
 }
 
-func (s *Service) finalizeFailed(ctx context.Context, t domain.Task, attempts []domain.Attempt, res domain.TaskResult, taskErr *domain.TaskError, now time.Time) (domain.Task, error) {
+func (s *Service) finalizeFailed(ctx context.Context, t domain.Task, attempts []domain.Attempt, res domain.TaskResult, taskErr *domain.TaskError, now time.Time, infraFailures int) (domain.Task, error) {
 	if t.State == domain.TaskScheduled {
 		upd, err := s.step(ctx, t, domain.TaskDispatching, domain.EventTaskDispatched, mustJSON(map[string]any{
 			"task_id": string(t.ID), "state": string(domain.TaskDispatching),
@@ -488,10 +509,11 @@ func (s *Service) finalizeFailed(ctx context.Context, t domain.Task, attempts []
 		task.FinishedAt = &now
 		task.StateReason = errorCode(taskErr)
 		task.NextAttemptAt = nil
+		task.InfraFailures = infraFailures
 	})
 }
 
-func (s *Service) finalizeAwaiting(ctx context.Context, t domain.Task, attempts []domain.Attempt, res domain.TaskResult, taskErr *domain.TaskError, now time.Time) (domain.Task, error) {
+func (s *Service) finalizeAwaiting(ctx context.Context, t domain.Task, attempts []domain.Attempt, res domain.TaskResult, taskErr *domain.TaskError, now time.Time, infraFailures int) (domain.Task, error) {
 	upd, err := s.ensureRunning(ctx, t, now)
 	if err != nil {
 		return domain.Task{}, err
@@ -513,10 +535,11 @@ func (s *Service) finalizeAwaiting(ctx context.Context, t domain.Task, attempts 
 		task.LastError = taskErr
 		task.StateReason = "awaiting human"
 		task.NextAttemptAt = nil
+		task.InfraFailures = infraFailures
 	})
 }
 
-func (s *Service) scheduleRetry(ctx context.Context, t domain.Task, attempts []domain.Attempt, taskErr *domain.TaskError, now time.Time) (domain.Task, error) {
+func (s *Service) scheduleRetry(ctx context.Context, t domain.Task, attempts []domain.Attempt, taskErr *domain.TaskError, now time.Time, infraFailures int) (domain.Task, error) {
 	total, _ := usageTotals(attempts)
 	attemptsUsed := t.Attempts
 	if attemptsUsed < 1 {
@@ -527,6 +550,7 @@ func (s *Service) scheduleRetry(ctx context.Context, t domain.Task, attempts []d
 	payload := mustJSON(map[string]any{
 		"task_id": string(t.ID), "attempt": attemptsUsed, "error_code": errorCode(taskErr),
 		"next_attempt_at": next.Format(time.RFC3339Nano), "delay_ms": delay.Milliseconds(),
+		"infra_failures": infraFailures, "max_infra_failures": maxInfraFailures(t),
 	})
 	return s.step(ctx, t, domain.TaskRetryWait, domain.EventTaskRetry, payload, now, func(task *domain.Task) {
 		task.UsageTotal = total
@@ -535,6 +559,14 @@ func (s *Service) scheduleRetry(ctx context.Context, t domain.Task, attempts []d
 		task.NextAttemptAt = &next
 		task.LeaseOwner = ""
 		task.LeaseUntil = nil
+		task.InfraFailures = infraFailures
+		if retryInvalidatesSession(taskErr.Code) {
+			// The old runtime session cannot be resumed (session_not_found /
+			// node loss). Clearing it forces the next attempt to create a new
+			// session and disables any stale affinity (§7.5/§9.4).
+			task.RuntimeSessionID = ""
+			task.RuntimeTurnID = ""
+		}
 	})
 }
 
@@ -553,6 +585,28 @@ func (s *Service) step(ctx context.Context, t domain.Task, target domain.TaskSta
 		return domain.Task{}, err
 	}
 	return updated, nil
+}
+
+// maxInfraFailures returns the task's independent infrastructure failure
+// budget (§9.4), falling back to the documented default 5.
+func maxInfraFailures(t domain.Task) int {
+	if t.MaxInfraFailures > 0 {
+		return t.MaxInfraFailures
+	}
+	return domain.DefaultMaxInfraFailures
+}
+
+// retryInvalidatesSession reports whether the failed session/node cannot be
+// reused for the next attempt. session_terminal/crash-before-session are also
+// treated as invalid so a retry never carries a dead session reference.
+func retryInvalidatesSession(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "session_not_found", "session_terminal", "node_unreachable", "node_not_found",
+		"create_session_failed", "runtime_client_error", "attempt_incomplete":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) shouldRetry(t domain.Task, taskErr *domain.TaskError, now time.Time) bool {

@@ -90,6 +90,13 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
   - 派发器只 claim `queued`，不会重复拾取 `retry_wait`。
 - 预算耗尽：默认 `failed` 且 `error.code=attempts_exhausted`；
   `metadata.on_exhausted=human` 时进入 `awaiting_human`，可人工 retry。
+- 基础设施失败预算（W-25）：可重试的节点/传输类失败（连接/DNS/5xx、
+  `create_session_failed`、`queue_full`、`rate_limited` 等）单独累计
+  `infra_failures`；达到 `max_infra_failures`（默认 5，创建时校验 `>=1`）时任务
+  默认 `failed` 且 `error.code=infra_exhausted`，`on_exhausted=human` 时进入
+  `awaiting_human`；人工 retry 重置 `infra_failures=0`。业务类可重试失败不消耗
+  该预算。重试路由软避让刚失败节点（唯一候选回退），`session_not_found`/节点
+  失联类错误清空旧 session/turn 强制新 session。
 
 ## 5. 父子任务汇聚
 
@@ -106,7 +113,8 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
 - `internal/aggregate/aggregate_test.go`：winning attempt、usage、UTF-8 截断、
   子任务排序、`none/all_success/any_success/quorum` 策略。
 - `internal/results/service_test.go`：成功落库、重试退避、重复回报不重复重试、
-  预算耗尽、`on_exhausted=human`、到期提升、父任务 all_success、backoff。
+  预算耗尽、`on_exhausted=human`、到期提升、父任务 all_success、backoff；
+  基础设施失败预算递增/耗尽、会话失效清理与人工 retry 重置。
 - `internal/store/tasks_test.go`：`FinishAttempt` 只成功一次、
   `UpdateTaskWithEvent` 版本 CAS/非法转换/事件序号。
 - `internal/api/tasks_test.go`：结果回报 API、幂等重放、非法状态、缺失 attempt。
@@ -116,7 +124,6 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
 - **派发与对账**：W-15 已实现 `scheduler` claim/dispatch worker、turn 轮询对账、
   `GET /messages` 最终消息拉取与 usage 提取；dispatcher 的 runtime SSE 订阅仍未接入
   （客户端 `Events` 已实现并测试）。
-- **基础设施失败预算**：`infra_failures`/`max_infra_failures` 尚未单独计数。
 - **节点熔断联动**：结果服务只处理任务重试；把基础设施失败计入节点
   `degraded/quarantined` 需要 dispatch worker 接线。
 - **artifacts 校验**：仅存储声明引用，不做 sha256/大小验证（设计允许 MVP 为空）。

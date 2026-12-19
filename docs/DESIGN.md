@@ -1621,6 +1621,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     state_reason       TEXT NOT NULL DEFAULT '',
     attempts           INTEGER NOT NULL DEFAULT 0,
     max_attempts       INTEGER NOT NULL DEFAULT 1,
+    infra_failures     INTEGER NOT NULL DEFAULT 0,
+    max_infra_failures INTEGER NOT NULL DEFAULT 5,
     timeout_ms         INTEGER,
     result_format      TEXT NOT NULL DEFAULT 'text',
     aggregation        TEXT NOT NULL DEFAULT 'none',
@@ -1646,7 +1648,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK (result_format IN ('text','json')),
     CHECK (aggregation IN ('none','all_success','any_success','quorum')),
     CHECK (attempts >= 0),
-    CHECK (max_attempts >= 1)
+    CHECK (max_attempts >= 1),
+    CHECK (infra_failures >= 0),
+    CHECK (max_infra_failures >= 1)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idem

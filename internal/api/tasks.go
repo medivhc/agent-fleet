@@ -16,24 +16,26 @@ import (
 )
 
 const (
-	maxTaskBody    = 1 << 20 // 1 MiB request body cap (§12.1)
-	maxGoalBytes   = 256 << 10
-	defaultTimeout = 30 * time.Minute
-	defaultAttempt = 3
+	maxTaskBody     = 1 << 20 // 1 MiB request body cap (§12.1)
+	maxGoalBytes    = 256 << 10
+	defaultTimeout  = 30 * time.Minute
+	defaultAttempt  = 3
+	defaultMaxInfra = domain.DefaultMaxInfraFailures
 )
 
 type createTaskRequest struct {
-	Goal         string                   `json:"goal"`
-	Acceptance   string                   `json:"acceptance"`
-	To           string                   `json:"to,omitempty"` // platoon target hint (§12.8)
-	ParentID     *string                  `json:"parent_id"`
-	Capabilities domain.CapabilityRequest `json:"capabilities"`
-	Priority     *int                     `json:"priority"`
-	MaxAttempts  *int                     `json:"max_attempts"`
-	Timeout      string                   `json:"timeout"`
-	ResultFormat string                   `json:"result_format"`
-	Aggregation  string                   `json:"aggregation"`
-	Metadata     map[string]string        `json:"metadata"`
+	Goal             string                   `json:"goal"`
+	Acceptance       string                   `json:"acceptance"`
+	To               string                   `json:"to,omitempty"` // platoon target hint (§12.8)
+	ParentID         *string                  `json:"parent_id"`
+	Capabilities     domain.CapabilityRequest `json:"capabilities"`
+	Priority         *int                     `json:"priority"`
+	MaxAttempts      *int                     `json:"max_attempts"`
+	MaxInfraFailures *int                     `json:"max_infra_failures"`
+	Timeout          string                   `json:"timeout"`
+	ResultFormat     string                   `json:"result_format"`
+	Aggregation      string                   `json:"aggregation"`
+	Metadata         map[string]string        `json:"metadata"`
 }
 
 type taskCreatedResponse struct {
@@ -59,6 +61,8 @@ type taskView struct {
 	StateReason      string                   `json:"state_reason,omitempty"`
 	Attempts         int                      `json:"attempts"`
 	MaxAttempts      int                      `json:"max_attempts"`
+	InfraFailures    int                      `json:"infra_failures"`
+	MaxInfraFailures int                      `json:"max_infra_failures"`
 	TimeoutMS        int64                    `json:"timeout_ms,omitempty"`
 	ResultFormat     string                   `json:"result_format"`
 	Aggregation      string                   `json:"aggregation"`
@@ -160,6 +164,14 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "max_attempts must be >= 1", false)
 		return
 	}
+	maxInfraFailures := defaultMaxInfra
+	if req.MaxInfraFailures != nil {
+		maxInfraFailures = *req.MaxInfraFailures
+	}
+	if maxInfraFailures < 1 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "max_infra_failures must be >= 1", false)
+		return
+	}
 	timeout := defaultTimeout
 	if req.Timeout != "" {
 		timeout, err = time.ParseDuration(req.Timeout)
@@ -238,23 +250,24 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task := domain.Task{
-		ID:           domain.TaskID(s.deps.IDs.New(domain.PrefixTask)),
-		ParentID:     toTaskID(parentID),
-		Issuer:       issuer,
-		Source:       source,
-		Goal:         req.Goal,
-		Acceptance:   req.Acceptance,
-		Capabilities: req.Capabilities,
-		Priority:     priority,
-		State:        domain.TaskQueued,
-		MaxAttempts:  maxAttempts,
-		Timeout:      timeout,
-		ResultFormat: resultFormat,
-		Aggregation:  aggregation,
-		Metadata:     metadata,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-		Version:      1,
+		ID:               domain.TaskID(s.deps.IDs.New(domain.PrefixTask)),
+		ParentID:         toTaskID(parentID),
+		Issuer:           issuer,
+		Source:           source,
+		Goal:             req.Goal,
+		Acceptance:       req.Acceptance,
+		Capabilities:     req.Capabilities,
+		Priority:         priority,
+		State:            domain.TaskQueued,
+		MaxAttempts:      maxAttempts,
+		MaxInfraFailures: maxInfraFailures,
+		Timeout:          timeout,
+		ResultFormat:     resultFormat,
+		Aggregation:      aggregation,
+		Metadata:         metadata,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+		Version:          1,
 	}
 	task.RootID = task.ID
 	if rootID != "" {
@@ -622,6 +635,8 @@ func newTaskView(t domain.Task) taskView {
 		StateReason:      t.StateReason,
 		Attempts:         t.Attempts,
 		MaxAttempts:      t.MaxAttempts,
+		InfraFailures:    t.InfraFailures,
+		MaxInfraFailures: t.MaxInfraFailures,
 		ResultFormat:     t.ResultFormat,
 		Aggregation:      t.Aggregation,
 		RuntimeSessionID: t.RuntimeSessionID,
