@@ -353,80 +353,181 @@ func (m *migrator) Execute(ctx context.Context, p Plan) (Result, error) {
 		return fail(fmt.Errorf("migration.Execute %s: handoff turn %s ended %s", t.ID, turn.ID, turn.Status))
 	}
 
-	// Normalize the task to running before the atomic commit so every
-	// intermediate transition is legal (queued/scheduled/waiting paths).
-	t, err = m.ensureRunning(ctx, t)
-	if err != nil {
-		return fail(err)
-	}
-	if _, err := m.store.AppendTaskEvent(ctx, domain.TaskEvent{
-		TaskID: t.ID, Type: domain.EventTaskMigrating,
-		Payload: []byte(fmt.Sprintf(`{"migration_id":%q,"from_node":%q,"to_node":%q,"old_attempt":%d}`,
-			string(mig.ID), string(p.From), string(p.To), oldAttempt.Number)),
-		CreatedAt: m.clock.Now().UTC(),
-	}); err != nil {
-		return fail(fmt.Errorf("migration.Execute %s: migrating event: %w", t.ID, err))
-	}
-
+	// Commit atomically after normalizing the task to running. The task may
+	// change between Execute's initial read and commit (for example the old
+	// dispatcher reporting the attempt lost after the node disappears), so
+	// retry the CAS against a fresh task snapshot when the handoff is still
+	// valid instead of misclassifying the benign race as a failed migration.
 	newAttemptID := domain.AttemptID(m.ids.New(domain.PrefixAttempt))
-	now = m.clock.Now().UTC()
-	newAttempt := domain.Attempt{
-		ID:               newAttemptID,
-		TaskID:           t.ID,
-		Number:           newNo,
-		NodeID:           p.To,
-		State:            domain.AttemptRunning,
-		IdempotencyKey:   idemKey,
-		RuntimeSessionID: session.ID,
-		RuntimeTurnID:    turn.ID,
-		DispatchAt:       &now,
-		StartedAt:        &now,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
-	mig.State = domain.MigrationCompleted
-	mig.UpdatedAt = now
-	mig.CompletedAt = &now
-	mig.LastError = ""
-	nodeTo := p.To
-	committed, err := m.store.CommitMigration(ctx, store.MigrationCommit{
-		TaskID:        t.ID,
-		ExpectVersion: t.Version,
-		OldAttemptID:  oldAttempt.ID,
-		Migration:     mig,
-		NewAttempt:    newAttempt,
-		Apply: func(task *domain.Task) error {
-			task.AssignedNode = &nodeTo
-			task.RuntimeSessionID = session.ID
-			task.RuntimeTurnID = turn.ID
-			task.Attempts = newNo
-			task.StateReason = "migrated from " + string(p.From) + " to " + string(p.To)
-			task.NextAttemptAt = nil
-			task.LastError = nil
-			if task.StartedAt == nil {
-				task.StartedAt = &now
-			}
-			if task.Metadata == nil {
-				task.Metadata = map[string]string{}
-			}
-			task.Metadata["migrated_from"] = string(p.From)
-			task.Metadata["migrated_at"] = now.Format(time.RFC3339)
-			return nil
-		},
-	})
+	committed, err := m.commitHandoff(ctx, t, oldAttempt, mig, newAttemptID, newNo,
+		idemKey, session.ID, turn.ID, p.From, p.To, fail)
 	if err != nil {
-		return fail(err)
+		return Result{}, err
 	}
 	_ = committed
 	return Result{
 		MigrationID:    mig.ID,
-		NewAttemptID:   newAttempt.ID,
+		NewAttemptID:   newAttemptID,
 		NewAttemptNo:   newNo,
 		NewSessionID:   session.ID,
 		NewTurnID:      turn.ID,
 		Mode:           mig.Mode,
 		WorkspaceMoved: false,
 	}, nil
+}
+
+// commitHandoff normalizes task state and commits the migration transaction,
+// refreshing the task and retrying on optimistic version conflicts. A
+// concurrent dispatcher report on the old node must not turn an otherwise
+// valid automatic handoff into a spurious failed migration.
+func (m *migrator) commitHandoff(ctx context.Context, task domain.Task, oldAttempt domain.Attempt,
+	mig domain.Migration, newAttemptID domain.AttemptID, newNo int, idemKey, sessionID, turnID string,
+	fromNode, toNode domain.NodeID, fail func(error) (Result, error)) (domain.Task, error) {
+	t := task
+	baseAttempts := task.Attempts
+	newAttempt := domain.Attempt{
+		ID:               newAttemptID,
+		TaskID:           t.ID,
+		Number:           newNo,
+		NodeID:           toNode,
+		State:            domain.AttemptRunning,
+		IdempotencyKey:   idemKey,
+		RuntimeSessionID: sessionID,
+		RuntimeTurnID:    turnID,
+	}
+	migratingEvent := false
+	var lastErr error
+	for i := 0; i < 8; i++ {
+		if i == 0 {
+			cur, gerr := m.store.GetTask(ctx, t.ID)
+			if gerr != nil {
+				return domain.Task{}, mustFail(fail, gerr)
+			}
+			t = cur
+		} else {
+			cur, gerr := m.store.GetTask(ctx, t.ID)
+			if gerr != nil {
+				return domain.Task{}, mustFail(fail, gerr)
+			}
+			if !canHandoffState(cur.State) {
+				lastErr = fmt.Errorf("migration.Execute %s: task state %s changed during handoff: %w", t.ID, cur.State, domain.ErrConflict)
+				break
+			}
+			if strings.EqualFold(strings.TrimSpace(cur.Metadata["migration"]), "never") {
+				lastErr = fmt.Errorf("migration.Execute %s: %w", t.ID, ErrMigrationDisabled)
+				break
+			}
+			if cur.Attempts != baseAttempts {
+				lastErr = fmt.Errorf("migration.Execute %s: task attempts changed during handoff: %w", t.ID, domain.ErrConflict)
+				break
+			}
+			curAttempt, aerr := m.store.GetAttempt(ctx, oldAttempt.ID)
+			if aerr != nil {
+				lastErr = aerr
+				break
+			}
+			if domain.IsTerminalAttemptState(curAttempt.State) && curAttempt.State != domain.AttemptLost {
+				lastErr = fmt.Errorf("migration.Execute %s: source attempt became %s: %w", t.ID, curAttempt.State, domain.ErrConflict)
+				break
+			}
+			if done, ok, ferr := m.store.FindCompletedMigration(ctx, cur.ID, oldAttempt.ID); ferr != nil {
+				lastErr = ferr
+				break
+			} else if ok && done.ID != mig.ID {
+				lastErr = fmt.Errorf("migration.Execute %s: source attempt already migrated by %s: %w", t.ID, done.ID, domain.ErrConflict)
+				break
+			}
+			t = cur
+		}
+		if !canHandoffState(t.State) {
+			lastErr = fmt.Errorf("migration.Execute %s: task state %s: %w", t.ID, t.State, domain.ErrInvalidTransition)
+			break
+		}
+
+		upd, eerr := m.ensureRunning(ctx, t)
+		if errors.Is(eerr, domain.ErrConflict) {
+			lastErr = eerr
+			continue
+		}
+		if eerr != nil {
+			return domain.Task{}, mustFail(fail, eerr)
+		}
+		t = upd
+		if !migratingEvent {
+			if _, aerr := m.store.AppendTaskEvent(ctx, domain.TaskEvent{
+				TaskID: t.ID, Type: domain.EventTaskMigrating,
+				Payload: []byte(fmt.Sprintf(`{"migration_id":%q,"from_node":%q,"to_node":%q,"old_attempt":%d}`,
+					string(mig.ID), string(fromNode), string(toNode), oldAttempt.Number)),
+				CreatedAt: m.clock.Now().UTC(),
+			}); aerr != nil {
+				return domain.Task{}, mustFail(fail, fmt.Errorf("migration.Execute %s: migrating event: %w", t.ID, aerr))
+			}
+			migratingEvent = true
+		}
+
+		now := m.clock.Now().UTC()
+		newAttempt.TaskID = t.ID
+		newAttempt.Number = newNo
+		newAttempt.NodeID = toNode
+		newAttempt.State = domain.AttemptRunning
+		newAttempt.IdempotencyKey = idemKey
+		newAttempt.RuntimeSessionID = sessionID
+		newAttempt.RuntimeTurnID = turnID
+		newAttempt.DispatchAt = &now
+		newAttempt.StartedAt = &now
+		newAttempt.CreatedAt = now
+		newAttempt.UpdatedAt = now
+		mig.State = domain.MigrationCompleted
+		mig.UpdatedAt = now
+		mig.CompletedAt = &now
+		mig.LastError = ""
+		nodeTo := toNode
+		committed, cerr := m.store.CommitMigration(ctx, store.MigrationCommit{
+			TaskID:        t.ID,
+			ExpectVersion: t.Version,
+			OldAttemptID:  oldAttempt.ID,
+			Migration:     mig,
+			NewAttempt:    newAttempt,
+			Apply: func(task *domain.Task) error {
+				task.AssignedNode = &nodeTo
+				task.RuntimeSessionID = sessionID
+				task.RuntimeTurnID = turnID
+				task.Attempts = newNo
+				task.StateReason = "migrated from " + string(fromNode) + " to " + string(toNode)
+				task.NextAttemptAt = nil
+				task.LastError = nil
+				if task.StartedAt == nil {
+					task.StartedAt = &now
+				}
+				if task.Metadata == nil {
+					task.Metadata = map[string]string{}
+				}
+				task.Metadata["migrated_from"] = string(fromNode)
+				task.Metadata["migrated_at"] = now.Format(time.RFC3339)
+				return nil
+			},
+		})
+		if errors.Is(cerr, domain.ErrConflict) {
+			lastErr = cerr
+			continue
+		}
+		if cerr != nil {
+			return domain.Task{}, mustFail(fail, cerr)
+		}
+		return committed, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("migration.Execute %s: commit conflict: %w", t.ID, domain.ErrConflict)
+	}
+	return domain.Task{}, mustFail(fail, lastErr)
+}
+
+func mustFail(fail func(error) (Result, error), cause error) error {
+	_, err := fail(cause)
+	if err == nil {
+		return cause
+	}
+	return err
 }
 
 // replay returns the existing completed handoff for an already-migrated

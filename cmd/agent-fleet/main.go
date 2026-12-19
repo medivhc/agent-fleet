@@ -260,6 +260,7 @@ func runCoord(args []string) error {
 		Runtime:    rtFactory,
 		Dispatcher: dispatcher,
 		Results:    resSvc,
+		Migrator:   migrator,
 		Audit:      auditRec,
 		Metrics:    metrics,
 		Clock:      clock.System{},

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +48,12 @@ type Options struct {
 	// arrives. ReconcileInterval controls active-attempt reconciliation.
 	PollInterval      time.Duration
 	ReconcileInterval time.Duration
+	// AutoMigrateBackoff throttles retries after a failed automatic handoff for
+	// the same source attempt. AutoMigrateMaxFailures bounds how many failed
+	// attempts the scheduler makes before falling back to normal
+	// reconcile/retry behavior. Zero values use production defaults.
+	AutoMigrateBackoff     time.Duration
+	AutoMigrateMaxFailures int
 }
 
 // Service is the command surface exposed to api.
@@ -85,12 +92,17 @@ const (
 	defaultPollEvery   = 50 * time.Millisecond
 	defaultReconcileIn = time.Second
 	defaultMaxAttempts = 3
+
+	defaultAutoMigrateBackoff     = 5 * time.Second
+	defaultAutoMigrateMaxFailures = 3
+	autoMigrationStaleAfter       = 30 * time.Second
 )
 
 type scheduler struct {
 	deps Deps
 
 	mu      sync.Mutex
+	autoMu  sync.Mutex
 	running bool
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -136,6 +148,12 @@ func New(deps Deps) Service {
 	}
 	if deps.Options.ReconcileInterval <= 0 {
 		deps.Options.ReconcileInterval = defaultReconcileIn
+	}
+	if deps.Options.AutoMigrateBackoff <= 0 {
+		deps.Options.AutoMigrateBackoff = defaultAutoMigrateBackoff
+	}
+	if deps.Options.AutoMigrateMaxFailures <= 0 {
+		deps.Options.AutoMigrateMaxFailures = defaultAutoMigrateMaxFailures
 	}
 	if deps.Dispatcher == nil && deps.Store != nil && deps.Results != nil && deps.Runtime != nil {
 		deps.Dispatcher = NewHTTPDispatcher(DispatcherDeps{
@@ -257,12 +275,6 @@ func (s *scheduler) queueTick(ctx context.Context) {
 	if ctx.Err() != nil || s.deps.Store == nil || s.deps.Dispatcher == nil {
 		return
 	}
-	if s.deps.Metrics != nil {
-		if tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: domain.TaskQueued, Limit: 200}); err == nil {
-			s.deps.Metrics.Observe("fleet_queue_depth", float64(len(tasks)), nil)
-		}
-		s.deps.Metrics.Observe("fleet_tasks_inflight", float64(len(s.activeSnapshot())), nil)
-	}
 	if s.deps.Results != nil {
 		if n, err := s.deps.Results.PromoteDueRetries(ctx, 100); err != nil {
 			if ctx.Err() == nil {
@@ -274,6 +286,16 @@ func (s *scheduler) queueTick(ctx context.Context) {
 				s.deps.Metrics.Inc("fleet_retry_promoted_total", map[string]string{})
 			}
 		}
+	}
+	// Migrate lost/offline attempts after promotion and before claiming,
+	// otherwise a retry_wait task would be claimed and dispatched as a fresh
+	// cold session before the migrator can preserve its context.
+	s.autoMigrateTick(ctx)
+	if s.deps.Metrics != nil {
+		if tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: domain.TaskQueued, Limit: 200}); err == nil {
+			s.deps.Metrics.Observe("fleet_queue_depth", float64(len(tasks)), nil)
+		}
+		s.deps.Metrics.Observe("fleet_tasks_inflight", float64(len(s.activeSnapshot())), nil)
 	}
 
 	nodes, err := s.nodeSnapshot(ctx)
@@ -369,6 +391,11 @@ func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node) bool {
 		}
 		if t.Deadline != nil && !now.Before(*t.Deadline) {
 			s.expireQueued(ctx, t, now)
+			continue
+		}
+		// A queued task that is waiting on automatic migration backoff or an
+		// in-progress handoff must not be cold-dispatched by this loop.
+		if s.skipQueuedForAutoMigration(ctx, t) {
 			continue
 		}
 		attemptNo := t.Attempts + 1
@@ -492,6 +519,7 @@ func (s *scheduler) reconcileTick(ctx context.Context) {
 	if ctx.Err() != nil || s.deps.Store == nil || s.deps.Dispatcher == nil {
 		return
 	}
+	s.autoMigrateTick(ctx)
 	for _, state := range []domain.TaskState{domain.TaskScheduled, domain.TaskDispatching, domain.TaskRunning} {
 		tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: state, Limit: 200})
 		if err != nil {
@@ -545,6 +573,409 @@ func (s *scheduler) reconcileTick(ctx context.Context) {
 				}
 			}
 		}
+	}
+}
+
+// autoMigrateTick implements §10.4 automatic logical handoff. It looks for
+// active attempts on unavailable nodes and lost attempts waiting for a retry,
+// and hands their task context to a healthy capable node before the normal
+// reconciler turns the failure into a context-free retry.
+func (s *scheduler) autoMigrateTick(ctx context.Context) {
+	if s.deps.Migrator == nil || s.deps.Store == nil || s.deps.Router == nil || ctx.Err() != nil {
+		return
+	}
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	nodes, err := s.nodeSnapshot(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.deps.Logger.Debug("auto migration node snapshot failed", "err", err)
+		}
+		return
+	}
+	byID := make(map[domain.NodeID]domain.Node, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	for _, state := range []domain.TaskState{
+		domain.TaskScheduled, domain.TaskDispatching, domain.TaskRunning, domain.TaskRetryWait, domain.TaskQueued,
+	} {
+		tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: state, Limit: 200})
+		if err != nil {
+			if ctx.Err() == nil {
+				s.deps.Logger.Debug("auto migration list failed", "state", state, "err", err)
+			}
+			continue
+		}
+		for _, t := range tasks {
+			if ctx.Err() != nil {
+				return
+			}
+			s.autoMigrateTask(ctx, t, nodes, byID)
+		}
+	}
+}
+
+// autoMigrateTask evaluates one task and executes at most one handoff.
+func (s *scheduler) autoMigrateTask(ctx context.Context, t domain.Task, nodes []domain.Node, byID map[domain.NodeID]domain.Node) {
+	if !autoMigrationEnabled(t) {
+		return
+	}
+	attempts, err := s.deps.Store.ListAttempts(ctx, t.ID)
+	if err != nil || len(attempts) == 0 {
+		return
+	}
+	latest := attempts[0]
+	for _, a := range attempts[1:] {
+		if a.Number > latest.Number {
+			latest = a
+		}
+	}
+	// A lost attempt may sit in retry_wait (backoff) or already be promoted
+	// to queued; both are candidates for context-preserving handoff. Other
+	// terminal attempts are ordinary retry/result paths, not migrations.
+	lostRetry := latest.State == domain.AttemptLost &&
+		(t.State == domain.TaskRetryWait || t.State == domain.TaskQueued)
+	if !lostRetry && domain.IsTerminalAttemptState(latest.State) {
+		return
+	}
+	fromID := latest.NodeID
+	if fromID == "" && t.AssignedNode != nil {
+		fromID = *t.AssignedNode
+	}
+	if fromID == "" {
+		return
+	}
+	fromNode, hasFrom := byID[fromID]
+	if !hasFrom {
+		fromNode = domain.Node{ID: fromID, Status: domain.NodeOffline}
+	}
+	// Active attempts are only migrated when their node is offline or
+	// quarantined. A lost attempt (node loss, session_not_found, incomplete
+	// dispatch) cannot continue its old session even if the source node is
+	// healthy, so its context is migrated to another healthy target.
+	if !lostRetry && nodeAvailableForAutoMigration(fromNode) {
+		return
+	}
+
+	now := s.deps.Clock.Now().UTC()
+	migs, err := s.deps.Store.ListMigrations(ctx, t.ID)
+	if err != nil {
+		return
+	}
+	failures := 0
+	var lastFailed *domain.Migration
+	for i := range migs {
+		m := &migs[i]
+		if m.AttemptID == nil || *m.AttemptID != latest.ID {
+			continue
+		}
+		switch m.State {
+		case domain.MigrationFailed:
+			failures++
+			if lastFailed == nil || m.UpdatedAt.After(lastFailed.UpdatedAt) ||
+				(m.UpdatedAt.Equal(lastFailed.UpdatedAt) && m.CreatedAt.After(lastFailed.CreatedAt)) {
+				lastFailed = m
+			}
+		case domain.MigrationCompleted:
+			// Already handoff-committed; the task snapshot is stale or another
+			// loop completed it. Never create a second session for this attempt.
+			return
+		default:
+			// A concurrent manual handoff or a migration crashed mid-flight.
+			// Leave fresh in-progress records alone and let Execute retry stale
+			// ones on a later tick (they update the same task/attempt).
+			if now.Sub(m.UpdatedAt) < autoMigrationStaleAfter {
+				return
+			}
+		}
+	}
+	// A manual retry after migration exhaustion gets a fresh cold attempt
+	// instead of being immediately trapped in awaiting_human by the old
+	// source attempt's failure history.
+	manuallyRetried := t.State == domain.TaskQueued &&
+		t.Metadata["auto_migration_exhausted_attempt"] == string(latest.ID)
+	if manuallyRetried {
+		return
+	}
+	if failures >= s.deps.Options.AutoMigrateMaxFailures {
+		s.holdTaskForHuman(ctx, t.ID, latest, fromNode.ID, failures, lastFailed)
+		return
+	}
+	if lastFailed != nil && now.Sub(lastFailed.UpdatedAt) < s.deps.Options.AutoMigrateBackoff {
+		// Keep the task in retry_wait until the next migration attempt. Without
+		// this, PromoteDueRetries would dispatch a context-free cold attempt
+		// before the migration backoff elapsed.
+		s.deferRetryWait(ctx, t.ID, lastFailed.UpdatedAt.Add(s.deps.Options.AutoMigrateBackoff))
+		return
+	}
+
+	candidates := make([]domain.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.ID == fromID || n.Status != domain.NodeHealthy {
+			continue
+		}
+		candidates = append(candidates, n)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	decision, rerr := s.deps.Router.Route(ctx, t, candidates, latest.Number+1)
+	if rerr != nil || decision.NodeID == "" {
+		return
+	}
+	target, ok := byID[decision.NodeID]
+	if !ok || target.ID == fromNode.ID {
+		return
+	}
+	plan, perr := s.deps.Migrator.Plan(ctx, t, fromNode, target)
+	if perr != nil {
+		s.deps.Logger.Debug("auto migration plan skipped",
+			"task_id", t.ID, "attempt_id", latest.ID, "from", fromID, "to", target.ID, "err", perr)
+		return
+	}
+	res, eerr := s.deps.Migrator.Execute(ctx, plan)
+	if eerr != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.deps.Metrics != nil {
+			s.deps.Metrics.Inc("fleet_migration_total", map[string]string{
+				"mode":   string(plan.Mode),
+				"result": "failed",
+			})
+		}
+		s.deps.Logger.Warn("auto migration failed",
+			"task_id", t.ID, "attempt_id", latest.ID,
+			"from", fromNode.ID, "to", target.ID, "err", eerr)
+		s.recordAudit(ctx, "task.auto_migration_failed", t.ID, map[string]any{
+			"attempt_id":   string(latest.ID),
+			"attempt_no":   latest.Number,
+			"from_node":    string(fromNode.ID),
+			"to_node":      string(target.ID),
+			"migration_id": string(plan.MigrationID),
+			"error":        eerr.Error(),
+		})
+		newFailures := failures + 1
+		failedAt := s.deps.Clock.Now().UTC()
+		if newFailures >= s.deps.Options.AutoMigrateMaxFailures {
+			failed := domain.Migration{
+				ID: plan.MigrationID, TaskID: t.ID, FromNode: fromNode.ID,
+				ToNode: target.ID, State: domain.MigrationFailed, LastError: eerr.Error(),
+				UpdatedAt: failedAt,
+			}
+			s.holdTaskForHuman(ctx, t.ID, latest, fromNode.ID, newFailures, &failed)
+			return
+		}
+		// If the task is already in retry_wait, push its promotion past the
+		// migration backoff so it cannot be dispatched cold in the meantime.
+		s.deferRetryWait(ctx, t.ID, failedAt.Add(s.deps.Options.AutoMigrateBackoff))
+		return
+	}
+	if s.deps.Metrics != nil {
+		s.deps.Metrics.Inc("fleet_migration_total", map[string]string{
+			"mode":   string(res.Mode),
+			"result": "ok",
+		})
+	}
+	s.deps.Logger.Info("auto migration committed",
+		"task_id", t.ID, "attempt_id", latest.ID, "from", fromNode.ID, "to", target.ID,
+		"migration_id", res.MigrationID, "new_attempt", res.NewAttemptNo, "reused", res.Reused)
+	s.recordAudit(ctx, "task.auto_migrated", t.ID, map[string]any{
+		"attempt_id":      string(latest.ID),
+		"attempt_no":      latest.Number,
+		"from_node":       string(fromNode.ID),
+		"to_node":         string(target.ID),
+		"migration_id":    string(res.MigrationID),
+		"new_attempt":     res.NewAttemptNo,
+		"new_session":     res.NewSessionID,
+		"mode":            string(res.Mode),
+		"workspace_moved": res.WorkspaceMoved,
+		"reused":          res.Reused,
+	})
+	s.signalWake()
+}
+
+func autoMigrationEnabled(t domain.Task) bool {
+	switch strings.ToLower(strings.TrimSpace(t.Metadata["migration"])) {
+	case "never", "manual":
+		return false
+	default:
+		return true
+	}
+}
+
+func nodeAvailableForAutoMigration(n domain.Node) bool {
+	switch n.Status {
+	case domain.NodeOffline, domain.NodeQuarantined:
+		return false
+	default:
+		return true
+	}
+}
+
+// skipQueuedForAutoMigration reports whether a queued task with a lost latest
+// attempt is still inside automatic-migration backoff, has a fresh in-progress
+// migration, or has exhausted its migration budget and should be handed to
+// awaiting_human instead of being claimed as a cold attempt.
+func (s *scheduler) skipQueuedForAutoMigration(ctx context.Context, t domain.Task) bool {
+	if s.deps.Migrator == nil || !autoMigrationEnabled(t) {
+		return false
+	}
+	attempts, err := s.deps.Store.ListAttempts(ctx, t.ID)
+	if err != nil || len(attempts) == 0 {
+		return false
+	}
+	latest := attempts[0]
+	for _, a := range attempts[1:] {
+		if a.Number > latest.Number {
+			latest = a
+		}
+	}
+	if latest.State != domain.AttemptLost ||
+		t.Metadata["auto_migration_exhausted_attempt"] == string(latest.ID) {
+		return false
+	}
+	migs, err := s.deps.Store.ListMigrations(ctx, t.ID)
+	if err != nil {
+		return false
+	}
+	now := s.deps.Clock.Now().UTC()
+	failures := 0
+	for i := range migs {
+		m := &migs[i]
+		if m.AttemptID == nil || *m.AttemptID != latest.ID {
+			continue
+		}
+		switch m.State {
+		case domain.MigrationFailed:
+			failures++
+			if now.Sub(m.UpdatedAt) < s.deps.Options.AutoMigrateBackoff {
+				return true
+			}
+		case domain.MigrationCompleted:
+			// Stale queued snapshot; leave it to the normal claim path only
+			// if no migration can run. Never cold-dispatch over a completed
+			// handoff record.
+			return true
+		default:
+			if now.Sub(m.UpdatedAt) < autoMigrationStaleAfter {
+				return true
+			}
+		}
+	}
+	return failures >= s.deps.Options.AutoMigrateMaxFailures
+}
+
+// deferRetryWait pushes a retry_wait task's promotion time forward without
+// changing its state, so automatic migration can retry after backoff before a
+// cold dispatch consumes another attempt.
+func (s *scheduler) deferRetryWait(ctx context.Context, taskID domain.TaskID, until time.Time) {
+	for i := 0; i < 5; i++ {
+		t, err := s.deps.Store.GetTask(ctx, taskID)
+		if err != nil || t.State != domain.TaskRetryWait {
+			return
+		}
+		if t.NextAttemptAt != nil && !t.NextAttemptAt.Before(until) {
+			return
+		}
+		err = s.deps.Store.UpdateTask(ctx, t.ID, t.Version, func(task *domain.Task) error {
+			if task.State != domain.TaskRetryWait {
+				return domain.ErrConflict
+			}
+			next := until
+			task.NextAttemptAt = &next
+			return nil
+		})
+		if err == nil || !errors.Is(err, domain.ErrConflict) {
+			if err != nil && ctx.Err() == nil {
+				s.deps.Logger.Debug("defer retry wait failed", "task_id", taskID, "err", err)
+			}
+			return
+		}
+	}
+}
+
+// holdTaskForHuman terminates the active attempt (if any) and moves the task
+// to awaiting_human after repeated automatic migration failures. Manual retry
+// can return it to queued; the metadata marker prevents the old failure
+// history from immediately trapping that manual retry.
+func (s *scheduler) holdTaskForHuman(ctx context.Context, taskID domain.TaskID, latest domain.Attempt, fromNode domain.NodeID, failures int, lastFailed *domain.Migration) {
+	if !domain.IsTerminalAttemptState(latest.State) {
+		now := s.deps.Clock.Now().UTC()
+		if err := s.deps.Store.FinishAttempt(ctx, domain.Attempt{
+			ID: latest.ID, TaskID: taskID, NodeID: latest.NodeID,
+			State: domain.AttemptLost, FinishedAt: &now,
+			Error: &domain.TaskError{
+				Code: "migration_failed", NodeID: latest.NodeID, Attempt: latest.Number,
+				Message: "automatic migration failed repeatedly", Retryable: false,
+			},
+		}, domain.TaskResult{}); err != nil && !errors.Is(err, domain.ErrConflict) && ctx.Err() == nil {
+			s.deps.Logger.Debug("finish attempt before awaiting human failed",
+				"task_id", taskID, "attempt_id", latest.ID, "err", err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		cur, err := s.deps.Store.GetTask(ctx, taskID)
+		if err != nil || domain.IsTerminalTaskState(cur.State) {
+			return
+		}
+		now := s.deps.Clock.Now().UTC()
+		payload, _ := json.Marshal(map[string]any{
+			"task_id": string(taskID), "code": "migration_failed",
+			"failures": failures, "from_node": string(fromNode),
+		})
+		event := domain.TaskEvent{
+			TaskID: taskID, AttemptID: &latest.ID,
+			Type: domain.EventTaskAwaitingHuman, Payload: payload, CreatedAt: now,
+		}
+		_, err = s.deps.Store.UpdateTaskWithEvent(ctx, cur.ID, cur.Version, func(task *domain.Task) error {
+			if domain.IsTerminalTaskState(task.State) {
+				return domain.ErrConflict
+			}
+			nextErr := &domain.TaskError{
+				Code: "migration_failed", Retryable: false,
+				NodeID: fromNode, Attempt: latest.Number,
+				Message: fmt.Sprintf("automatic migration failed %d times", failures),
+			}
+			task.State = domain.TaskAwaitingHuman
+			task.StateReason = "automatic migration failed repeatedly"
+			task.LastError = nextErr
+			task.NextAttemptAt = nil
+			task.LeaseOwner = ""
+			task.LeaseUntil = nil
+			if task.FinishedAt == nil {
+				task.FinishedAt = &now
+			}
+			if task.Metadata == nil {
+				task.Metadata = map[string]string{}
+			}
+			task.Metadata["auto_migration_exhausted_attempt"] = string(latest.ID)
+			return nil
+		}, event)
+		if errors.Is(err, domain.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				s.deps.Logger.Warn("hold task for human failed", "task_id", taskID, "err", err)
+			}
+			return
+		}
+		detail := map[string]any{
+			"attempt_id": string(latest.ID), "attempt_no": latest.Number,
+			"from_node": string(fromNode), "failures": failures,
+			"code": "migration_failed",
+		}
+		if lastFailed != nil {
+			detail["to_node"] = string(lastFailed.ToNode)
+			detail["migration_id"] = string(lastFailed.ID)
+			detail["last_error"] = lastFailed.LastError
+		}
+		s.recordAudit(ctx, "task.auto_migration_exhausted", taskID, detail)
+		s.deps.Logger.Warn("automatic migration exhausted; task awaiting human",
+			"task_id", taskID, "attempt_id", latest.ID, "failures", failures)
+		return
 	}
 }
 

@@ -4,7 +4,8 @@
 ## 当前状态
 
 W-02 骨架 + W-10 节点注册与心跳 + W-11 任务模型与路由 + W-12 结果汇聚与重试 +
-W-13 会话迁移/续跑 + W-14 platoon 互通 + W-15 e2e/跨平台 + W-16 控制面安全与审计已完成：包布局、领域类型与接口、
+W-13 会话迁移/续跑 + W-14 platoon 互通 + W-15 e2e/跨平台 + W-16 控制面安全与审计 +
+W-17 可观测性/健康检查 + W-18 自动逻辑迁移已完成：包布局、领域类型与接口、
 SQLite 迁移、节点 Repository、Registry 状态机（pending/healthy/degraded/draining/offline/quarantined）、
 主动探测、静态发现、节点 API、任务 CRUD/幂等/取消/重试/事件流、纯路由选择器、
 原子 claim 事务、有界 worker 调度循环、真实 agent-runtime HTTP 派发与对账
@@ -16,10 +17,12 @@ platoon 来源任务与精简轮询视图、协调者进程锁（Unix `flock` / 
 `doctor` 探测、多节点/故障/崩溃恢复/父子汇聚/platoon e2e 测试与跨平台 CI 矩阵，
 以及 HTTP Bearer 鉴权/token 引导、`X-Request-ID` 与请求日志、审计哈希链（`/v1/audit/verify`）、
 `coordinator_lease` 持久租约、`max_queue` 队列上限（`503 queue_full`），以及 Prometheus
-指标（`/v1/metrics`）与 `/v1/healthz` 就绪/starting/draining 状态。
+指标（`/v1/metrics`）与 `/v1/healthz` 就绪/starting/draining 状态，节点故障/quarantined/
+`session_not_found` 自动逻辑会话迁移、失败退避与连续失败转 `awaiting_human`，以及迁移历史 API
+（`GET /v1/tasks/{id}/migrations`）。
 
 仍需后续工作项补齐的部分包括：dispatcher 的 SSE 流式订阅（当前用 `GetTurn`/`ListMessages`
-轮询对账，SSE 客户端已实现并测试）、节点故障自动触发逻辑会话迁移、platoon 适配器的运行时配置接线，
+轮询对账，SSE 客户端已实现并测试）、platoon 适配器的运行时配置接线，
 以及真机 Termux 回归。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准，
 平台说明见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
@@ -36,8 +39,8 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 
 `coord` 启动时获取 `<data_dir>/coordinator.lock`（已被占用时退出码 `3`）与
 `coordinator_lease` 租约，提供 `/v1/healthz`、`/v1/version`、`/v1/nodes` 节点管理、
-`/v1/tasks` 任务/事件/取消/重试/结果回报/`handoff` 与 `/v1/audit/verify`、`/v1/audit/events`
-审计 API，并自动运行心跳探测、调度派发与对账循环。配置 `api_token_file` 后除
+`/v1/tasks` 任务/事件/取消/重试/结果回报/`handoff`/`migrations` 与 `/v1/audit/verify`、`/v1/audit/events`
+审计 API，并自动运行心跳探测、调度派发、自动逻辑迁移与对账循环。配置 `api_token_file` 后除
 `/v1/healthz`、`/v1/version` 外的 API 都要求 `Authorization: Bearer <token>`；
 非 loopback 监听必须配置该文件。
 
@@ -47,5 +50,6 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 [`docs/coordinator/13-migration.md`](docs/coordinator/13-migration.md)、
 [`docs/coordinator/14-platoon.md`](docs/coordinator/14-platoon.md)、
 [`docs/coordinator/15-e2e.md`](docs/coordinator/15-e2e.md)、
-[`docs/coordinator/16-security-audit.md`](docs/coordinator/16-security-audit.md) 与
-[`docs/coordinator/17-observability.md`](docs/coordinator/17-observability.md)。
+[`docs/coordinator/16-security-audit.md`](docs/coordinator/16-security-audit.md)、
+[`docs/coordinator/17-observability.md`](docs/coordinator/17-observability.md) 与
+[`docs/coordinator/18-auto-migration.md`](docs/coordinator/18-auto-migration.md)。

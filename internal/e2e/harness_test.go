@@ -18,6 +18,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
+	"github.com/medivhc/agent-fleet/internal/migration"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/routing"
@@ -46,13 +47,15 @@ func (f runtimeFactory) ForNode(_ context.Context, n domain.Node) (runtime.Runti
 }
 
 type envOptions struct {
-	dbPath      string
-	reconcile   time.Duration
-	poll        time.Duration
-	retryBase   time.Duration
-	start       bool
-	nodeMut     map[domain.NodeID]func(*registry.NodeSpec)
-	nodeWeights map[domain.NodeID]float64
+	dbPath                 string
+	reconcile              time.Duration
+	poll                   time.Duration
+	retryBase              time.Duration
+	start                  bool
+	nodeMut                map[domain.NodeID]func(*registry.NodeSpec)
+	nodeWeights            map[domain.NodeID]float64
+	autoMigrateBackoff     time.Duration
+	autoMigrateMaxFailures int
 }
 
 type env struct {
@@ -146,21 +149,24 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 		Store: db, Results: resSvc, Runtime: factory,
 		Clock: clock.System{}, IDs: id.New(), PollInterval: 3 * time.Millisecond,
 	})
+	migrator := migration.New(db, factory, migration.Options{Clock: clock.System{}, IDs: id.New()})
 	sched := scheduler.New(scheduler.Deps{
 		Store: db, Registry: reg, Router: routing.New(routing.Options{}),
-		Dispatcher: disp, Results: resSvc, Runtime: factory, Audit: auditRec,
+		Dispatcher: disp, Results: resSvc, Runtime: factory, Migrator: migrator, Audit: auditRec,
 		Clock: clock.System{}, IDs: id.New(),
 		Options: scheduler.Options{
-			MaxRunningTasks:    16,
-			DispatchWorkers:    8,
-			DefaultMaxAttempts: 3,
-			LeaseTTL:           2 * time.Second,
-			PollInterval:       opts.poll,
-			ReconcileInterval:  opts.reconcile,
+			MaxRunningTasks:        16,
+			DispatchWorkers:        8,
+			DefaultMaxAttempts:     3,
+			LeaseTTL:               2 * time.Second,
+			PollInterval:           opts.poll,
+			ReconcileInterval:      opts.reconcile,
+			AutoMigrateBackoff:     opts.autoMigrateBackoff,
+			AutoMigrateMaxFailures: opts.autoMigrateMaxFailures,
 		},
 	})
 	handler := api.New(api.Deps{
-		Store: db, Scheduler: sched, Registry: reg, Results: resSvc,
+		Store: db, Scheduler: sched, Registry: reg, Results: resSvc, Migrator: migrator,
 		Audit: auditRec, Clock: clock.System{}, IDs: id.New(), Version: "e2e",
 	}).Handler()
 	srv := httptest.NewServer(handler)

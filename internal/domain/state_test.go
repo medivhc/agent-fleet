@@ -14,6 +14,10 @@ func TestCanTransitionLegal(t *testing.T) {
 		{TaskAwaitingHuman, TaskQueued},
 		{TaskQueued, TaskCancelled},
 		{TaskRunning, TaskCancelled},
+		// W-18 migration exhaustion can hold any active task for a human.
+		{TaskQueued, TaskAwaitingHuman},
+		{TaskRunning, TaskAwaitingHuman},
+		{TaskRetryWait, TaskAwaitingHuman},
 	}
 	for _, tc := range cases {
 		if !CanTransition(tc.from, tc.to) {

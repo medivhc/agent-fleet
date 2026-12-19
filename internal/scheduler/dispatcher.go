@@ -370,7 +370,8 @@ func (d *HTTPDispatcher) await(ctx context.Context, t domain.Task, a domain.Atte
 		// A user cancel marks the task/attempt terminal in the store. Stop
 		// polling immediately and make sure the runtime also cancels.
 		if cur, err := d.store.GetTask(ctx, a.TaskID); err == nil {
-			if cur.State == domain.TaskCancelled || cur.State == domain.TaskFailed || cur.State == domain.TaskSucceeded {
+			if cur.State == domain.TaskCancelled || cur.State == domain.TaskFailed ||
+				cur.State == domain.TaskSucceeded || cur.State == domain.TaskAwaitingHuman {
 				d.cancelSession(client, a.RuntimeSessionID)
 				return a, nil
 			}
