@@ -866,6 +866,7 @@ queued ──route──▶ scheduled ──dispatch──▶ dispatching ──
 | `aggregating` | `awaiting_human` | 子任务部分失败且策略要求人工 | 可人工 retry |
 | `retry_wait` | `queued` | 退避到期 | 增加 attempt 计数 |
 | `retry_wait` | `cancelled` | 取消 | 终态 |
+| `queued/scheduled/dispatching/running/retry_wait` | `awaiting_human` | 自动迁移连续失败达到上限 | 先落 active attempt lost，写 `task.awaiting_human`；人工 retry 可回 `queued` |
 | `awaiting_human` | `queued` | 人工 retry | 重置 max_attempts 可选 |
 | 任意非终态 | `cancelled` | 取消（递归子任务） | 终态 |
 
@@ -1847,6 +1848,7 @@ COMMIT;
 | POST | `/v1/tasks/{id}/cancel` | 递归取消；202 |
 | POST | `/v1/tasks/{id}/retry` | 人工重试 failed/awaiting_human |
 | POST | `/v1/tasks/{id}/handoff` | 强制迁移到指定节点（W-13） |
+| GET | `/v1/tasks/{id}/migrations` | 任务迁移记录（W-18 自动迁移/人工 handoff） |
 | GET | `/v1/tasks/{id}/attempts` | attempt 历史 |
 | GET | `/v1/nodes` | 节点列表/健康/负载 |
 | POST | `/v1/nodes/{id}/drain` | 停止接新任务 |

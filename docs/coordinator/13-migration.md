@@ -2,7 +2,8 @@
 
 > 对应设计：[`docs/DESIGN.md`](../DESIGN.md) §10、§11.2、§12。
 > 状态：2026-12-19 实现；MVP 逻辑迁移（Plan/Extract/Seed/Verify/Commit）、
-> `session_migrations` 仓储与人工 handoff API 已就位；自动触发留给调度/对账接线。
+> `session_migrations` 仓储与人工 handoff API 已就位；自动触发由 W-18 接入调度/对账
+> 链路（见 [`18-auto-migration.md`](18-auto-migration.md)）。
 
 ## 1. 已实现
 
@@ -56,6 +57,8 @@
    - 任一步版本冲突或非法转换都整体回滚。
    - 迁移前若任务仍在 `queued/scheduled/dispatching/retry_wait`，会沿合法转换
      推进到 `running` 并写对应事件，避免非法跳转。
+   - `Execute` 提交阶段遇到并发任务版本变化（例如旧节点回报 attempt lost）时，会按
+     最新任务快照重新归一化状态并重试 CAS；只有任务已不再满足迁移条件时才失败。
 6. **事件**：迁移过程写 `task.migrating`（含 migration/from/to/旧 attempt 序号）
    与 `task.migrated`（含 migration/from/to/新 session/turn）。
 
@@ -140,9 +143,10 @@
 
 ## 7. 未完成 / 后续
 
-- **自动触发**：节点 offline/quarantined 或 `session_not_found` 时的自动迁移
-  需要 scheduler dispatch/reconcile 循环调用 `migrator.Plan/Execute`；W-15 已提供
-  reconciler 循环，但尚未接入自动迁移，本包当前交付人工 handoff。
+- **自动触发**：已由 W-18 补齐（`docs/coordinator/18-auto-migration.md`）：
+  调度器在 offline/quarantined 活跃 attempt 与 lost 重试 attempt
+  （含 `session_not_found`）上自动调用 `migrator.Plan/Execute`，迁移失败退避，
+  连续失败达到上限转 `awaiting_human`。
 - **容量与版本校验**：Plan 当前检查健康与能力，未硬校验 `max_concurrent` 余量
   与节点版本兼容矩阵（由人工 handoff 与后续调度补足）。
 - **旧 session 未完成 tool call**：设计中的“等 cancel 落盘或补合成结果”尚未做

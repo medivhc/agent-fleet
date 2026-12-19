@@ -283,7 +283,13 @@ func TestE2ENodeFailureRetryToHealthyNode(t *testing.T) {
 		o.retryBase = 2 * time.Millisecond
 	})
 
-	id := env.createTaskOK(taskBody("", 3, "5s", "text"), map[string]string{"X-Fleet-Issuer": "ci"})
+	// Disable automatic migration so this test keeps covering the W-15
+	// fallback path (attempt lost -> retry_wait -> fresh attempt on a healthy
+	// node); W-18 automatic handoff is covered in auto_migration_test.go.
+	body := strings.Replace(taskBody("", 3, "5s", "text"),
+		`"metadata": {"model": "gpt-test", "workspace": "/workspace/e2e"}`,
+		`"metadata": {"model": "gpt-test", "workspace": "/workspace/e2e", "migration": "never"}`, 1)
+	id := env.createTaskOK(body, map[string]string{"X-Fleet-Issuer": "ci"})
 	testutil.Eventually(t, 3*time.Second, func() bool {
 		return len(rtA.SubmittedTurns()) > 0
 	})
@@ -346,6 +352,9 @@ func TestE2ENodeFailureRetryToHealthyNode(t *testing.T) {
 	}
 	if len(rtA.SubmittedTurns()) != 1 {
 		t.Fatalf("dead node received %d turns, want 1", len(rtA.SubmittedTurns()))
+	}
+	if migs, err := env.db.ListMigrations(context.Background(), domain.TaskID(id)); err != nil || len(migs) != 0 {
+		t.Fatalf("migration=never produced migrations=%+v err=%v", migs, err)
 	}
 }
 

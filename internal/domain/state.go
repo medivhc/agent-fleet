@@ -3,12 +3,12 @@ package domain
 // TaskTransitions is the authoritative task transition table from §5.2.
 // "Any non-terminal -> cancelled" is folded into CanTransition.
 var TaskTransitions = map[TaskState][]TaskState{
-	TaskQueued:        {TaskScheduled, TaskFailed, TaskCancelled},
-	TaskScheduled:     {TaskDispatching, TaskRetryWait, TaskCancelled},
-	TaskDispatching:   {TaskRunning, TaskRetryWait, TaskFailed, TaskCancelled},
-	TaskRunning:       {TaskAggregating, TaskRetryWait, TaskFailed, TaskCancelled},
+	TaskQueued:        {TaskScheduled, TaskFailed, TaskAwaitingHuman, TaskCancelled},
+	TaskScheduled:     {TaskDispatching, TaskRetryWait, TaskAwaitingHuman, TaskCancelled},
+	TaskDispatching:   {TaskRunning, TaskRetryWait, TaskFailed, TaskAwaitingHuman, TaskCancelled},
+	TaskRunning:       {TaskAggregating, TaskRetryWait, TaskFailed, TaskAwaitingHuman, TaskCancelled},
 	TaskAggregating:   {TaskSucceeded, TaskFailed, TaskAwaitingHuman, TaskCancelled},
-	TaskRetryWait:     {TaskQueued, TaskCancelled},
+	TaskRetryWait:     {TaskQueued, TaskAwaitingHuman, TaskCancelled},
 	TaskAwaitingHuman: {TaskQueued},
 }
 

@@ -110,6 +110,16 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.deps.Migrator.Execute(r.Context(), plan)
 	if err != nil {
+		if s.deps.Metrics != nil {
+			mode := string(plan.Mode)
+			if mode == "" {
+				mode = string(domain.MigrationLogical)
+			}
+			s.deps.Metrics.Inc("fleet_migration_total", map[string]string{
+				"mode":   mode,
+				"result": "failed",
+			})
+		}
 		writeMigrationError(w, err)
 		return
 	}

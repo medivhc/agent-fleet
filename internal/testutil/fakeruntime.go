@@ -169,6 +169,20 @@ func (f *FakeRuntime) CompleteTurn(sessionID, turnID, status, finishReason, erro
 	return false
 }
 
+// RemoveSession deletes one session (and its idempotency entries) so tests can
+// simulate session_not_found on an otherwise healthy node.
+func (f *FakeRuntime) RemoveSession(sessionID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.sessions, sessionID)
+	prefix := sessionID + "|"
+	for k := range f.idempotency {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.idempotency, k)
+		}
+	}
+}
+
 // SetFailCreateSession makes POST /v1/sessions return 500 until cleared.
 func (f *FakeRuntime) SetFailCreateSession(fail bool) {
 	f.mu.Lock()

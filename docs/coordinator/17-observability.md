@@ -26,7 +26,7 @@
 | `fleet_retry_total{reason=...}` | counter | 手动/调度重试计数 |
 | `fleet_retry_promoted_total` | counter | 退避到期晋升计数 |
 | `fleet_dispatch_total` | counter | 已启动 dispatch 计数 |
-| `fleet_migration_total{mode,result}` | counter | handoff 迁移计数 |
+| `fleet_migration_total{mode,result}` | counter | 迁移计数（人工 handoff 与 W-18 自动迁移的成功/失败） |
 
 ## 3. 健康检查
 
@@ -40,3 +40,6 @@
 
 - `internal/obs/prometheus_test.go`：渲染与并发安全。
 - `internal/api/metrics_test.go`：`/v1/metrics` 渲染、未配置 503、healthz 状态码。
+
+迁移运维可见性（`GET /v1/tasks/{id}/migrations`、自动迁移事件/审计/指标）见
+[`18-auto-migration.md`](18-auto-migration.md)。

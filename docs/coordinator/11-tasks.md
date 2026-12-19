@@ -55,6 +55,7 @@
 | GET | `/v1/tasks/{id}` | task + attempts（不含 transcript） |
 | GET | `/v1/tasks/{id}/attempts` | attempt 历史 |
 | GET | `/v1/tasks/{id}/events` | SSE；`Last-Event-ID`（或 `after`）回放，终态后关闭 |
+| GET | `/v1/tasks/{id}/migrations` | 迁移历史（人工 handoff 与 W-18 自动迁移） |
 | POST | `/v1/tasks/{id}/cancel` | `202 {"cancelled_tasks":N}`；已终态 `200` |
 | POST | `/v1/tasks/{id}/retry` | `202`；仅 failed/awaiting_human，否则 `409 invalid_transition` |
 
