@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/medivhc/agent-fleet/internal/api"
+	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
@@ -58,6 +59,7 @@ type env struct {
 	t          *testing.T
 	db         *store.DB
 	dbPath     string
+	audit      audit.Recorder
 	reg        registry.Registry
 	res        *results.Service
 	dispatcher *scheduler.HTTPDispatcher
@@ -91,7 +93,8 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 		_ = db.Close()
 		t.Fatalf("Migrate: %v", err)
 	}
-	reg := registry.New(registry.Deps{Store: db, Clock: clock.System{}})
+	auditRec := audit.New(db, clock.System{})
+	reg := registry.New(registry.Deps{Store: db, Audit: auditRec, Clock: clock.System{}})
 	factory := runtimeFactory{runtimes: runtimes}
 
 	ids := make([]string, 0, len(runtimes))
@@ -145,7 +148,7 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 	})
 	sched := scheduler.New(scheduler.Deps{
 		Store: db, Registry: reg, Router: routing.New(routing.Options{}),
-		Dispatcher: disp, Results: resSvc, Runtime: factory,
+		Dispatcher: disp, Results: resSvc, Runtime: factory, Audit: auditRec,
 		Clock: clock.System{}, IDs: id.New(),
 		Options: scheduler.Options{
 			MaxRunningTasks:    16,
@@ -158,12 +161,12 @@ func newEnv(t *testing.T, runtimes map[domain.NodeID]*testutil.FakeRuntime, mut 
 	})
 	handler := api.New(api.Deps{
 		Store: db, Scheduler: sched, Registry: reg, Results: resSvc,
-		Clock: clock.System{}, IDs: id.New(), Version: "e2e",
+		Audit: auditRec, Clock: clock.System{}, IDs: id.New(), Version: "e2e",
 	}).Handler()
 	srv := httptest.NewServer(handler)
 
 	e := &env{
-		t: t, db: db, dbPath: opts.dbPath, reg: reg, res: resSvc,
+		t: t, db: db, dbPath: opts.dbPath, audit: auditRec, reg: reg, res: resSvc,
 		dispatcher: disp, sched: sched, srv: srv, runtimes: runtimes, factory: factory,
 	}
 	t.Cleanup(e.close)

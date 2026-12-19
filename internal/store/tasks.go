@@ -29,6 +29,17 @@ const defaultIdempotencyTTL = 24 * time.Hour
 // idempotency record in one transaction. A hit on (scope, key) returns the
 // stored task with created=false; a different request hash is a conflict.
 func (d *DB) CreateTask(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord) (domain.Task, bool, error) {
+	return d.createTask(ctx, t, rec, 0)
+}
+
+// CreateTaskWithQueueLimit is CreateTask with an atomic queue-depth check.
+// maxQueue <= 0 means unlimited. An idempotent replay is checked before the
+// limit so clients can still read back a previously accepted task.
+func (d *DB) CreateTaskWithQueueLimit(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord, maxQueue int) (domain.Task, bool, error) {
+	return d.createTask(ctx, t, rec, maxQueue)
+}
+
+func (d *DB) createTask(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord, maxQueue int) (domain.Task, bool, error) {
 	now := time.Now().UTC()
 	if t.ID == "" {
 		return domain.Task{}, false, fmt.Errorf("store.CreateTask: task id is required")
@@ -74,6 +85,18 @@ func (d *DB) CreateTask(ctx context.Context, t domain.Task, rec domain.Idempoten
 				return domain.Task{}, false, fmt.Errorf("store.CreateTask %s: commit: %w", t.ID, err)
 			}
 			return existing, false, nil
+		}
+	}
+
+	if maxQueue > 0 {
+		var queued int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM tasks WHERE state = ?`, string(domain.TaskQueued),
+		).Scan(&queued); err != nil {
+			return domain.Task{}, false, fmt.Errorf("store.CreateTask %s: count queue: %w", t.ID, err)
+		}
+		if queued >= maxQueue {
+			return domain.Task{}, false, fmt.Errorf("store.CreateTask %s: %w", t.ID, domain.ErrQueueFull)
 		}
 	}
 

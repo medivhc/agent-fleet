@@ -25,6 +25,7 @@ type Store interface {
 
 	// tasks / attempts
 	CreateTask(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord) (task domain.Task, created bool, err error)
+	CreateTaskWithQueueLimit(ctx context.Context, t domain.Task, rec domain.IdempotencyRecord, maxQueue int) (task domain.Task, created bool, err error)
 	GetTask(ctx context.Context, id domain.TaskID) (domain.Task, error)
 	ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Task, string, error)
 	CancelTask(ctx context.Context, id domain.TaskID, actor string) (int, error)
@@ -47,4 +48,15 @@ type Store interface {
 	ListMigrations(ctx context.Context, taskID domain.TaskID) ([]domain.Migration, error)
 	CommitMigration(ctx context.Context, c MigrationCommit) (domain.Task, error)
 	FindCompletedMigration(ctx context.Context, taskID domain.TaskID, oldAttemptID domain.AttemptID) (domain.Migration, bool, error)
+
+	// audit (append-only hash chain)
+	AppendAuditEvent(ctx context.Context, ev AuditEvent) (AuditEvent, error)
+	ListAuditEvents(ctx context.Context, after int64, limit int) ([]AuditEvent, int64, error)
+	VerifyAuditChain(ctx context.Context) (AuditVerifyResult, error)
+
+	// coordinator lease
+	AcquireCoordinatorLease(ctx context.Context, owner string, ttl time.Duration, now time.Time) (CoordinatorLease, bool, error)
+	RenewCoordinatorLease(ctx context.Context, owner string, ttl time.Duration, now time.Time) (CoordinatorLease, error)
+	ReleaseCoordinatorLease(ctx context.Context, owner string) error
+	GetCoordinatorLease(ctx context.Context) (CoordinatorLease, bool, error)
 }

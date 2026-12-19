@@ -1,14 +1,16 @@
-// Package api is the HTTP control plane. It serves health/version and the W-10
-// node endpoints; task and SSE endpoints still return a typed 501 until
-// W-11/W-12. Handlers validate and delegate; they never dispatch or change task
-// state directly.
+// Package api is the HTTP control plane. It serves health/version, node
+// management, task/event/handoff, and audit endpoints behind bearer auth
+// (when configured). Handlers validate and delegate; they never dispatch or
+// change task state directly.
 package api
 
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 
+	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/migration"
 	"github.com/medivhc/agent-fleet/internal/registry"
@@ -25,26 +27,32 @@ type Deps struct {
 	Registry  registry.Registry
 	Results   *results.Service
 	Migrator  migration.Migrator
+	Audit     audit.Recorder
 	Clock     domain.Clock
 	IDs       domain.IDGenerator
 	Version   string
+	AuthToken string
+	MaxQueue  int
+	Logger    *slog.Logger
 }
 
 // Server owns the HTTP routes.
 type Server struct {
 	deps Deps
 	mux  *http.ServeMux
+	http http.Handler
 }
 
 // New builds the route table.
 func New(deps Deps) *Server {
 	s := &Server{deps: deps, mux: http.NewServeMux()}
 	s.routes()
+	s.http = requestIDMiddleware(requestLogMiddleware(deps.Logger, s.withAuth(s.mux)))
 	return s
 }
 
 // Handler returns the root handler.
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.http }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealthz)
@@ -62,6 +70,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/retry", s.handleRetryTask)
 	s.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attempt_id}/result", s.handleAttemptResult)
 	s.mux.HandleFunc("POST /v1/tasks/{id}/handoff", s.handleHandoff)
+	s.mux.HandleFunc("GET /v1/audit/verify", s.handleAuditVerify)
+	s.mux.HandleFunc("GET /v1/audit/events", s.handleAuditEvents)
 
 	// Dispatch/reconcile is internal to the scheduler; HTTP exposes commands,
 	// result reports and handoff only.

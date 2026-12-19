@@ -1852,7 +1852,8 @@ COMMIT;
 | POST | `/v1/nodes/{id}/drain` | 停止接新任务 |
 | POST | `/v1/nodes/{id}/resume` | 恢复接任务 |
 | GET | `/v1/metrics` | Prometheus 文本（可选） |
-| GET | `/v1/audit/verify` | 校验控制面审计链 |
+| GET | `/v1/audit/verify` | 校验控制面审计链（返回断点） |
+| GET | `/v1/audit/events` | 分页列出审计事件（W-16 运维扩展） |
 
 ### 12.3 `POST /v1/tasks`
 

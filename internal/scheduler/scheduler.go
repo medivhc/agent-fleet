@@ -435,8 +435,34 @@ func (s *scheduler) expireQueued(ctx context.Context, t domain.Task, now time.Ti
 		task.NextAttemptAt = nil
 		return nil
 	}, domain.TaskEvent{Type: domain.EventTaskFailed, Payload: payload, CreatedAt: now})
-	if err != nil && !errors.Is(err, domain.ErrConflict) && ctx.Err() == nil {
-		s.deps.Logger.Debug("expire queued task failed", "task_id", t.ID, "err", err)
+	if err != nil {
+		if !errors.Is(err, domain.ErrConflict) && ctx.Err() == nil {
+			s.deps.Logger.Debug("expire queued task failed", "task_id", t.ID, "err", err)
+		}
+		return
+	}
+	s.recordAudit(ctx, "task.expired", t.ID, map[string]any{
+		"state": string(domain.TaskFailed),
+		"code":  "deadline_exceeded",
+	})
+}
+
+func (s *scheduler) recordAudit(ctx context.Context, action string, taskID domain.TaskID, detail map[string]any) {
+	if s.deps.Audit == nil {
+		return
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil || len(raw) == 0 {
+		raw = []byte(`{}`)
+	}
+	if err := s.deps.Audit.Append(ctx, audit.Event{
+		TS:     s.deps.Clock.Now().UTC(),
+		Actor:  s.owner,
+		Action: action,
+		TaskID: &taskID,
+		Detail: raw,
+	}); err != nil && ctx.Err() == nil {
+		s.deps.Logger.Warn("audit append failed", "action", action, "task_id", taskID, "err", err)
 	}
 }
 

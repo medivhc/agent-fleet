@@ -274,7 +274,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	created, isNew, err := s.deps.Store.CreateTask(r.Context(), task, rec)
+	var (
+		created domain.Task
+		isNew   bool
+	)
+	if s.deps.MaxQueue > 0 {
+		created, isNew, err = s.deps.Store.CreateTaskWithQueueLimit(r.Context(), task, rec, s.deps.MaxQueue)
+	} else {
+		created, isNew, err = s.deps.Store.CreateTask(r.Context(), task, rec)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrIdempotencyConflict):
@@ -293,8 +301,17 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if !isNew {
 		status = http.StatusOK
 	}
-	if isNew && s.deps.Scheduler != nil {
-		_ = s.deps.Scheduler.Enqueue(r.Context(), created.ID)
+	if isNew {
+		taskID := created.ID
+		s.recordAudit(r, "task.create", &taskID, nil, map[string]any{
+			"source":           created.Source,
+			"goal_bytes":       len(req.Goal),
+			"acceptance_bytes": len(req.Acceptance),
+			"goal_sha256":      fmt.Sprintf("%x", sha256.Sum256([]byte(req.Goal))),
+		})
+		if s.deps.Scheduler != nil {
+			_ = s.deps.Scheduler.Enqueue(r.Context(), created.ID)
+		}
 	}
 	writeJSON(w, status, taskCreatedResponse{
 		ID:        string(created.ID),
@@ -510,6 +527,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
 		return
 	}
+	s.recordAudit(r, "task.cancel", &id, nil, map[string]any{"cancelled_tasks": n})
 	status := http.StatusOK
 	if n > 0 {
 		status = http.StatusAccepted
@@ -547,6 +565,7 @@ func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
 		return
 	}
+	s.recordAudit(r, "task.retry", &id, nil, map[string]any{"state": string(t.State)})
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"id":    string(t.ID),
 		"state": t.State,

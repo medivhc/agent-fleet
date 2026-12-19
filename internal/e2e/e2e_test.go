@@ -887,3 +887,70 @@ func TestE2ECrashRecoveryAdoptsUnpersistedTurn(t *testing.T) {
 			len(rt.Sessions()), len(rt.SubmittedTurns()))
 	}
 }
+
+// TestE2EAuditChainVerifyAndListing covers the W-16 control-plane audit path
+// through the real API/SQLite stack: node registration, task creation and
+// cancellation are hash-chained and verifiable over HTTP.
+func TestE2EAuditChainVerifyAndListing(t *testing.T) {
+	rt := testutil.NewFakeRuntime(t)
+	env := newEnv(t, map[domain.NodeID]*testutil.FakeRuntime{"node-a": rt})
+	id := env.createTaskOK(taskBody("", 2, "5s", "text"), map[string]string{"X-Fleet-Issuer": "alice"})
+	status, raw := env.do(http.MethodPost, "/v1/tasks/"+id+"/cancel", "", map[string]string{"X-Fleet-Issuer": "bob"})
+	if status != http.StatusAccepted && status != http.StatusOK {
+		t.Fatalf("cancel status = %d body=%s", status, raw)
+	}
+
+	status, raw = env.do(http.MethodGet, "/v1/audit/verify", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("verify status = %d body=%s", status, raw)
+	}
+	var verify struct {
+		OK        bool   `json:"ok"`
+		Events    int64  `json:"events"`
+		HeadHash  string `json:"head_hash"`
+		BrokenSeq int64  `json:"broken_seq"`
+	}
+	if err := json.Unmarshal(raw, &verify); err != nil {
+		t.Fatal(err)
+	}
+	if !verify.OK || verify.Events < 3 || verify.HeadHash == "" || verify.BrokenSeq != 0 {
+		t.Fatalf("verify = %+v", verify)
+	}
+
+	status, raw = env.do(http.MethodGet, "/v1/audit/events?after=0&limit=100", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("events status = %d body=%s", status, raw)
+	}
+	var list struct {
+		Events []struct {
+			Seq    int64           `json:"seq"`
+			Actor  string          `json:"actor"`
+			Action string          `json:"action"`
+			TaskID *string         `json:"task_id"`
+			Detail json.RawMessage `json:"detail"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, ev := range list.Events {
+		seen[ev.Action] = true
+		if ev.Action == "task.create" {
+			if ev.Actor != "alice" || ev.TaskID == nil || *ev.TaskID != id {
+				t.Fatalf("task.create audit = %+v", ev)
+			}
+			if strings.Contains(string(ev.Detail), "fix the login endpoint") {
+				t.Fatalf("audit leaked goal: %s", ev.Detail)
+			}
+		}
+		if ev.Action == "task.cancel" && ev.Actor != "bob" {
+			t.Fatalf("task.cancel actor = %q", ev.Actor)
+		}
+	}
+	for _, action := range []string{"node.registered", "task.create", "task.cancel"} {
+		if !seen[action] {
+			t.Fatalf("missing audit action %q in %+v", action, list.Events)
+		}
+	}
+}
