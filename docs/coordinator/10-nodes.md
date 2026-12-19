@@ -74,5 +74,5 @@ quarantined ──probe ok──▶ quarantined（需人工 resume）
 - 真实 HTTP 派发/对账与结果汇聚已由 W-12/W-15 补齐；dispatcher 当前轮询对账，
   runtime SSE 流式订阅（`Events` 客户端已实现）待接入。
 - 协调者进程锁已由 W-15 补齐（`internal/coordlock`）；`coordinator_lease` 与
-  HTTP API 鉴权仍待后续工作项。
+  HTTP API 鉴权已在 W-16 接入（见 `docs/coordinator/16-security-audit.md`）。
 - 动态注册（V2）与 nexus 发现实现（V2）。

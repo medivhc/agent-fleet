@@ -94,8 +94,9 @@ func migrationVersion(name string) (int, error) {
 }
 
 // splitStatements splits a .sql file on semicolons while ignoring semicolons
-// inside line comments and quoted literals. The migration files are plain DDL
-// (no triggers with BEGIN...END), so this stays intentionally small.
+// inside line comments, quoted literals and CREATE TRIGGER ... BEGIN ... END
+// bodies. The embedded migrations are plain DDL plus append-only audit
+// triggers, so this stays intentionally small.
 func splitStatements(script string) []string {
 	const (
 		normal = iota
@@ -105,15 +106,45 @@ func splitStatements(script string) []string {
 	)
 
 	var (
-		out   []string
-		b     strings.Builder
-		state = normal
+		out        []string
+		b          strings.Builder
+		word       strings.Builder
+		state      = normal
+		hasCreate  bool
+		inTrigger  bool
+		blockDepth int
 	)
+	flushWord := func() {
+		if word.Len() == 0 {
+			return
+		}
+		switch strings.ToUpper(word.String()) {
+		case "CREATE":
+			hasCreate = true
+		case "TRIGGER":
+			if hasCreate {
+				inTrigger = true
+			}
+		case "BEGIN":
+			if inTrigger {
+				blockDepth++
+			}
+		case "END":
+			if inTrigger && blockDepth > 0 {
+				blockDepth--
+			}
+		}
+		word.Reset()
+	}
 	flush := func() {
+		flushWord()
 		if hasSQL(b.String()) {
 			out = append(out, b.String())
 		}
 		b.Reset()
+		hasCreate = false
+		inTrigger = false
+		blockDepth = 0
 	}
 
 	for i := 0; i < len(script); i++ {
@@ -122,17 +153,29 @@ func splitStatements(script string) []string {
 		case normal:
 			switch {
 			case c == '-' && i+1 < len(script) && script[i+1] == '-':
+				flushWord()
 				state = lineComment
 				i++
 			case c == '\'':
+				flushWord()
 				state = singleQuote
 				b.WriteByte(c)
 			case c == '"':
+				flushWord()
 				state = doubleQuote
 				b.WriteByte(c)
 			case c == ';':
-				flush()
+				flushWord()
+				if blockDepth > 0 {
+					b.WriteByte(c)
+				} else {
+					flush()
+				}
+			case isSQLWordByte(c):
+				word.WriteByte(c)
+				b.WriteByte(c)
 			default:
+				flushWord()
 				b.WriteByte(c)
 			}
 		case singleQuote:
@@ -164,6 +207,10 @@ func splitStatements(script string) []string {
 	}
 	flush()
 	return out
+}
+
+func isSQLWordByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func hasSQL(part string) bool {

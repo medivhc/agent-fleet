@@ -5,9 +5,11 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
+	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/discovery"
 	"github.com/medivhc/agent-fleet/internal/domain"
@@ -37,6 +39,7 @@ type Deps struct {
 	Store     store.Store
 	Discovery discovery.Discovery
 	Runtime   runtime.RuntimeFactory
+	Audit     audit.Recorder
 	Clock     domain.Clock
 
 	// NodeTTL is how long a node may go without a successful probe before it
@@ -138,6 +141,10 @@ func (s *service) Register(ctx context.Context, spec NodeSpec) (domain.Node, err
 	if err := s.deps.Store.UpsertNode(ctx, n); err != nil {
 		return domain.Node{}, err
 	}
+	s.recordAudit("registry", "node.registered", n.ID, map[string]any{
+		"endpoint":       n.Endpoint,
+		"max_concurrent": n.MaxConcurrent,
+	})
 	return s.deps.Store.GetNode(ctx, n.ID)
 }
 
@@ -188,7 +195,11 @@ func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
 			next.Status = domain.NodeHealthy
 			next.CooldownUntil = nil
 		}
-		return s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next)
+		if err := s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next); err != nil {
+			return err
+		}
+		s.recordTransition("registry", h.NodeID, cur.Status, next.Status, "heartbeat", "")
+		return nil
 	}
 
 	next.FailureCount = cur.FailureCount + 1
@@ -205,7 +216,11 @@ func (s *service) Heartbeat(ctx context.Context, h Heartbeat) error {
 			next.Status = domain.NodeOffline
 		}
 	}
-	return s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next)
+	if err := s.deps.Store.UpdateNodeHealth(ctx, h.NodeID, next); err != nil {
+		return err
+	}
+	s.recordTransition("registry", h.NodeID, cur.Status, next.Status, "heartbeat_failed", "")
+	return nil
 }
 
 // Snapshot returns the current node list, ordered by id by the store.
@@ -245,8 +260,57 @@ func (s *service) Mark(ctx context.Context, id domain.NodeID, st domain.NodeStat
 	default:
 		return fmt.Errorf("registry.Mark %s: unsupported target status %q", id, st)
 	}
-	_ = reason // persisted by the audit recorder (W-12); node row has no reason column
-	return s.deps.Store.UpdateNodeHealth(ctx, id, next)
+	if err := s.deps.Store.UpdateNodeHealth(ctx, id, next); err != nil {
+		return err
+	}
+	action := "node." + string(st)
+	switch st {
+	case domain.NodeDraining:
+		action = "node.drain"
+	case domain.NodePending:
+		action = "node.resume"
+	case domain.NodeQuarantined:
+		action = "node.quarantine"
+	}
+	s.recordTransition("api", id, cur.Status, st, action, reason)
+	return nil
+}
+
+func (s *service) recordTransition(actor string, id domain.NodeID, from, to domain.NodeStatus, action, reason string) {
+	if s.deps.Audit == nil {
+		return
+	}
+	if action == "heartbeat" || action == "heartbeat_failed" {
+		if from == to {
+			return
+		}
+		action = "node." + string(to)
+	}
+	detail := map[string]any{"from": string(from), "to": string(to)}
+	if reason != "" {
+		detail["reason"] = reason
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return
+	}
+	now := s.deps.Clock.Now().UTC()
+	_ = s.deps.Audit.Append(context.Background(), audit.Event{
+		TS: now, Actor: actor, Action: action, NodeID: &id, Detail: raw,
+	})
+}
+
+func (s *service) recordAudit(actor, action string, id domain.NodeID, detail map[string]any) {
+	if s.deps.Audit == nil {
+		return
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return
+	}
+	_ = s.deps.Audit.Append(context.Background(), audit.Event{
+		TS: s.deps.Clock.Now().UTC(), Actor: actor, Action: action, NodeID: &id, Detail: raw,
+	})
 }
 
 func (s *service) ewma(prev, sample float64) float64 {

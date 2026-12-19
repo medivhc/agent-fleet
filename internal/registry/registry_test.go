@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/store"
 	"github.com/medivhc/agent-fleet/internal/testutil"
@@ -262,5 +263,61 @@ func TestUnknownNode(t *testing.T) {
 	}
 	if err := reg.Mark(ctx, "missing", domain.NodeDraining, ""); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("Mark err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRegistryAuditsLifecycleTransitions(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewDB(t)
+	clk := testutil.NewFakeClock(time.Unix(1_700_000_000, 0).UTC())
+	rec := audit.New(db, clk)
+	reg := New(Deps{
+		Store: db, Audit: rec, Clock: clk, NodeTTL: 35 * time.Second, QuarantineThreshold: 2,
+	})
+	n, err := reg.Register(ctx, nodeSpec("node-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Mark(ctx, n.ID, domain.NodeDraining, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Mark(ctx, n.ID, domain.NodePending, "operator resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeHealthy, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeOffline, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeOffline, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if err := reg.Heartbeat(ctx, Heartbeat{NodeID: n.ID, Status: domain.NodeOffline, At: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	events, _, err := rec.List(ctx, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"node.registered", "node.drain", "node.resume", "node.healthy", "node.quarantined"}
+	if len(events) != len(want) {
+		t.Fatalf("audit events = %d (%+v), want %d", len(events), events, len(want))
+	}
+	for i, action := range want {
+		if events[i].Action != action {
+			t.Fatalf("event[%d] action = %q, want %q", i, events[i].Action, action)
+		}
+		if events[i].NodeID == nil || *events[i].NodeID != n.ID {
+			t.Fatalf("event[%d] node = %v", i, events[i].NodeID)
+		}
+	}
+	res, err := rec.Verify(ctx)
+	if err != nil || !res.OK || res.Events != int64(len(want)) {
+		t.Fatalf("verify = %+v err=%v", res, err)
 	}
 }

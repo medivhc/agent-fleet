@@ -48,7 +48,16 @@ func TestMigrateCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := db.write.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 {
-		t.Fatalf("schema_migrations rows = %d, want 2", count)
+	if count != 3 {
+		t.Fatalf("schema_migrations rows = %d, want 3", count)
+	}
+	for _, trigger := range []string{"audit_no_update", "audit_no_delete"} {
+		var name string
+		err := db.write.QueryRowContext(ctx,
+			`SELECT name FROM sqlite_master WHERE type='trigger' AND name=?`, trigger,
+		).Scan(&name)
+		if err != nil {
+			t.Errorf("trigger %s missing: %v", trigger, err)
+		}
 	}
 }

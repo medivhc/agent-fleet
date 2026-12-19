@@ -113,6 +113,14 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeMigrationError(w, err)
 		return
 	}
+	s.recordAudit(r, "task.handoff", &taskID, &toID, map[string]any{
+		"from_node":    string(fromNode.ID),
+		"to_node":      string(toNode.ID),
+		"mode":         string(res.Mode),
+		"migration_id": string(res.MigrationID),
+		"new_attempt":  res.NewAttemptNo,
+		"reused":       res.Reused,
+	})
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"task_id":         string(t.ID),
 		"migration_id":    string(res.MigrationID),

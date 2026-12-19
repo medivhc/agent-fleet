@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/medivhc/agent-fleet/internal/api"
+	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/clock"
 	"github.com/medivhc/agent-fleet/internal/config"
 	"github.com/medivhc/agent-fleet/internal/coordlock"
@@ -107,12 +108,6 @@ func runCoord(args []string) error {
 	if err != nil {
 		return err
 	}
-	// HTTP auth is not implemented yet. Until it lands, refuse to expose the
-	// control plane unauthenticated on a non-loopback address.
-	if !config.IsLoopbackListen(cfg.Listen) {
-		return fmt.Errorf("coord: listen %q is not loopback; HTTP auth is not implemented yet", cfg.Listen)
-	}
-
 	log := obs.NewLogger(os.Stderr, "info")
 	if err := ensureDataDir(cfg.DataDir); err != nil {
 		return err
@@ -128,6 +123,13 @@ func runCoord(args []string) error {
 			log.Warn("coordinator lock release failed", "err", err)
 		}
 	}()
+	apiToken, err := config.LoadOrCreateAPIToken(cfg.APITokenFile)
+	if err != nil {
+		return fmt.Errorf("coord: API token: %w", err)
+	}
+	if !config.IsLoopbackListen(cfg.Listen) && apiToken == "" {
+		return fmt.Errorf("coord: listen %q is not loopback and API auth is not configured", cfg.Listen)
+	}
 	db, err := store.Open(context.Background(), filepath.Join(cfg.DataDir, "agent.db"))
 	if err != nil {
 		return err
@@ -140,14 +142,61 @@ func runCoord(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	leaseOwner := fmt.Sprintf("%s/%d", cfg.CoordinatorID, os.Getpid())
+	leaseTTL := cfg.LeaseTTL.Std()
+	if _, ok, err := db.AcquireCoordinatorLease(ctx, leaseOwner, leaseTTL, time.Now().UTC()); err != nil {
+		return fmt.Errorf("coord: acquire coordinator lease: %w", err)
+	} else if !ok {
+		return fmt.Errorf("coord: coordinator lease for %s is held by another owner", cfg.CoordinatorID)
+	}
+	leaseCtx, stopLease := context.WithCancel(context.Background())
+	leaseDone := make(chan struct{})
+	go func() {
+		defer close(leaseDone)
+		interval := leaseTTL / 3
+		if interval < 50*time.Millisecond {
+			interval = 50 * time.Millisecond
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+				rctx, cancel := context.WithTimeout(leaseCtx, time.Second)
+				_, rerr := db.RenewCoordinatorLease(rctx, leaseOwner, leaseTTL, time.Now().UTC())
+				cancel()
+				if rerr != nil {
+					if leaseCtx.Err() == nil {
+						log.Warn("coordinator lease renew failed; stopping coordinator", "err", rerr)
+						stop()
+					}
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopLease()
+		<-leaseDone
+		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := db.ReleaseCoordinatorLease(rctx, leaseOwner); err != nil {
+			log.Warn("coordinator lease release failed", "err", err)
+		}
+	}()
+
 	// §3.3 startup order: register configured nodes (pending), take one probe
 	// sweep, then start the HTTP server and the periodic prober.
 	specs := nodeSpecs(cfg)
 	rtFactory := buildRuntimeFactory(cfg, log)
+	auditRec := audit.New(db, clock.System{})
 	reg := registry.New(registry.Deps{
 		Store:     db,
 		Discovery: discovery.NewStatic(specs),
 		Runtime:   rtFactory,
+		Audit:     auditRec,
 		Clock:     clock.System{},
 		NodeTTL:   cfg.NodeTTL.Std(),
 	})
@@ -208,6 +257,7 @@ func runCoord(args []string) error {
 		Runtime:    rtFactory,
 		Dispatcher: dispatcher,
 		Results:    resSvc,
+		Audit:      auditRec,
 		Clock:      clock.System{},
 		IDs:        id.New(),
 		Logger:     log,
@@ -237,9 +287,13 @@ func runCoord(args []string) error {
 		Registry:  reg,
 		Results:   resSvc,
 		Migrator:  migrator,
+		Audit:     auditRec,
 		Clock:     clock.System{},
 		IDs:       id.New(),
 		Version:   version,
+		AuthToken: apiToken,
+		MaxQueue:  cfg.MaxQueue,
+		Logger:    log,
 	}).Handler()
 
 	httpSrv := &http.Server{
@@ -250,7 +304,7 @@ func runCoord(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("coord listening", "addr", cfg.Listen, "nodes", len(specs))
+		log.Info("coord listening", "addr", cfg.Listen, "nodes", len(specs), "auth", apiToken != "")
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

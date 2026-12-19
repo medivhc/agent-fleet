@@ -1,6 +1,6 @@
-# 平台支持（W-15 更新）
+# 平台支持（W-16 更新）
 
-> 状态：2026-12-19 W-15 补齐跨平台进程锁、跨平台测试矩阵与 Termux 部署说明。
+> 状态：2026-12-19 W-16 补齐 API token 引导/鉴权、`coordinator_lease` 与审计迁移的跨平台行为说明。
 > 对应设计：[`docs/DESIGN.md`](DESIGN.md) §3.2、§3.3、§14.4、§14.5。
 
 ## 目标平台与验证方式
@@ -38,7 +38,11 @@ make no-cgo              # go list -deps 不得包含包 C
   `0700`，SQLite 数据库 `agent.db` 在非 Windows 上强制 `0600`。
 - `coordinator.lock` 在 `<data_dir>/coordinator.lock`；非 Windows 强制 `0600`，
   Windows 由数据目录 ACL 保护。
-- 敏感 token 只从文件读取到内存，不写数据库、不写日志、不出现在 API 响应。
+- 敏感 token 只从文件读取到内存，不写数据库、不写日志、不出现在 API 响应；
+  请求日志只记录 method/path/status/latency/request id，不记录 query/body/Authorization。
+- `api_token_file` 首次启动时生成 32 字节随机 token（64 位 hex）并以 `0600`
+  创建（非 Windows 显式 `os.Chmod`，Windows 依赖数据目录 ACL）；已有文件在非
+  Windows 上若组/其他用户有权限则拒绝启动。
 
 ### 协调者进程锁（`internal/coordlock`）
 
@@ -78,8 +82,10 @@ make no-cgo              # go list -deps 不得包含包 C
 
 ### 监听地址与网络
 
-- 默认 `127.0.0.1:7420`；非 loopback 地址在 HTTP API 鉴权实现前会被 `coord`
-  拒绝启动。节点 endpoint 推荐 nexus `.internal` 主机名，只使用标准库 HTTP 客户端。
+- 默认 `127.0.0.1:7420`；非 loopback 监听必须配置 `api_token_file`（配置校验与
+  `coord` 启动均检查，缺失时拒绝启动）；配置后除 `/v1/healthz`、`/v1/version`
+  外的 API 均要求 `Authorization: Bearer <token>`。节点 endpoint 推荐 nexus
+  `.internal` 主机名，只使用标准库 HTTP 客户端。
 
 ## Termux（Android / arm64）部署
 
@@ -123,15 +129,19 @@ Termux 说明：
   `coordinator.lock`，含子进程互斥测试与退出码 3。
 - [x] Windows token ACL 部署说明（`icacls` 示例）；代码不打印/不持久化 token。
 - [x] `file:` DSN 在 Windows 路径下使用 `filepath.ToSlash`；路径统一经 `filepath`。
+- [x] `api_token_file` 首次生成/权限校验与 Windows ACL 说明；纯 Go 审计触发器
+  迁移（`BEGIN...END` 语句切分）在 Windows 与 Unix 共用同一 SQLite 引擎。
 - [x] Termux arm64 安装、构建、监听、路径、后台运行与最小 e2e 说明。
 - [x] CI 跨平台矩阵：`windows/amd64` 全量测试、`android/arm64` 等四目标测试二进制
   交叉编译、`no-cgo` 依赖检查。
 - [ ] 真机 Termux `doctor` + e2e 回归（需要 Android 设备或 self-hosted runner；
   本仓库本地验证环境为 Linux/amd64）。
+- [ ] 在 Windows 上实际验证 `api_token_file` 生成后 ACL 收紧流程（当前仅说明 + CI 全量测试）。
 
 ## 本地验证记录（Linux/amd64，2026-12-19）
 
-- `CGO_ENABLED=0 go build ./...`、`go vet ./...`、`go test -count=1 ./...` 全绿；
+- `CGO_ENABLED=0 go build ./...`、`go vet ./...`、`go test -count=1 ./...` 全绿
+  （含 W-16 鉴权、审计链、租约、队列上限与跨平台配置测试）；
 - `go test -race -count=1 ./...` 通过（如本机 C 工具链可用）；
 - `make cross` 四目标交叉编译通过；`make no-cgo` 依赖图无 `C`；
 - Windows/Android 实际 CI 运行由 GitHub Actions 矩阵执行。
