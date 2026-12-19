@@ -8,7 +8,7 @@
 
 | 能力 | 位置 |
 |---|---|
-| Prometheus 文本 sink（counter/histogram 渲染） | `internal/obs/prometheus.go` |
+| Prometheus 文本 sink（counter/gauge/histogram 渲染） | `internal/obs/prometheus.go` |
 | `/v1/metrics` 端点 | `internal/api/metrics.go`、`internal/api/server.go` |
 | `/v1/healthz` starting/ready/draining + 节点/队列摘要 | `internal/api/health.go` |
 | 调度器/结果服务/节点注册/迁移指标接线 | `internal/scheduler/scheduler.go`、`internal/results/service.go`、`internal/registry/registry.go`、`internal/api/handoff.go` |
@@ -18,11 +18,11 @@
 | 指标 | 类型 | 说明 |
 |---|---|---|
 | `fleet_tasks_total{state=...}` | counter | 任务终态计数（succeeded/failed/cancelled） |
-| `fleet_tasks_inflight` | gauge (observe) | 当前 in-flight attempt 数 |
-| `fleet_queue_depth` | gauge (observe) | 当前 queued 任务数 |
-| `fleet_node_healthy{node=...}` | gauge (observe) | 节点健康状态（1=healthy/degraded） |
-| `fleet_node_running{node=...}` | gauge (observe) | 节点 running 计数（预留） |
-| `fleet_dispatch_latency_seconds` | histogram | 单次 dispatch 耗时 |
+| `fleet_tasks_inflight` | gauge | 当前 in-flight attempt 数（`Metrics.Gauge`） |
+| `fleet_queue_depth` | gauge | 当前 queued 任务数（`Metrics.Gauge`） |
+| `fleet_node_healthy{node=...}` | gauge | 节点健康状态（1=healthy/degraded） |
+| `fleet_node_running{node=...}` | gauge | 节点 running 计数（预留，当前 0） |
+| `fleet_dispatch_latency_seconds` | histogram | 单次 dispatch 耗时（累计有限桶 + `+Inf` + sum/count） |
 | `fleet_retry_total{reason=...}` | counter | 手动/调度重试计数 |
 | `fleet_retry_promoted_total` | counter | 退避到期晋升计数 |
 | `fleet_dispatch_total` | counter | 已启动 dispatch 计数 |
@@ -38,8 +38,14 @@
 
 ## 4. 测试
 
-- `internal/obs/prometheus_test.go`：渲染与并发安全。
-- `internal/api/metrics_test.go`：`/v1/metrics` 渲染、未配置 503、healthz 状态码。
+- `internal/obs/prometheus_test.go`：counter/gauge/histogram 渲染、累计桶与
+  `+Inf`、标签转义/分离、并发安全。
+- `internal/api/metrics_test.go`：`/v1/metrics` 渲染（含 gauge 与 histogram）、
+  未配置 503、healthz 状态码。
+
+W-23 已把 gauge 从 `Observe` 拆分为独立 `Metrics.Gauge`，并为直方图补齐
+`le="+Inf"` 桶、`# TYPE` 声明和标签转义，详见
+[`23-prometheus-metrics.md`](23-prometheus-metrics.md)。
 
 迁移运维可见性（`GET /v1/tasks/{id}/migrations`、自动迁移事件/审计/指标）见
 [`18-auto-migration.md`](18-auto-migration.md)。

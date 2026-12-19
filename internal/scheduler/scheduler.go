@@ -296,9 +296,9 @@ func (s *scheduler) queueTick(ctx context.Context) {
 	s.autoMigrateTickAt(ctx, migrationNow)
 	if s.deps.Metrics != nil {
 		if tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: domain.TaskQueued, Limit: 200}); err == nil {
-			s.deps.Metrics.Observe("fleet_queue_depth", float64(len(tasks)), nil)
+			s.deps.Metrics.Gauge("fleet_queue_depth", float64(len(tasks)), nil)
 		}
-		s.deps.Metrics.Observe("fleet_tasks_inflight", float64(len(s.activeSnapshot())), nil)
+		s.deps.Metrics.Gauge("fleet_tasks_inflight", float64(len(s.activeSnapshot())), nil)
 	}
 
 	nodes, err := s.nodeSnapshot(ctx)

@@ -7,7 +7,7 @@ W-02 骨架 + W-10 节点注册与心跳 + W-11 任务模型与路由 + W-12 结
 W-13 会话迁移/续跑 + W-14 platoon 互通 + W-15 e2e/跨平台 + W-16 控制面安全与审计 +
 W-17 可观测性/健康检查 + W-18 自动逻辑迁移 + W-19 派发器 SSE 流式订阅 +
 W-20 运行时配置接线 + W-21 混合执行器与 platoon 虚拟节点路由 +
-W-22 多 platoon 上游与虚拟节点池路由已完成：
+W-22 多 platoon 上游与虚拟节点池路由 + W-23 Prometheus 指标语义与直方图规范化已完成：
 包布局、领域类型与接口、
 SQLite 迁移、节点 Repository、Registry 状态机（pending/healthy/degraded/draining/offline/quarantined）、
 主动探测、静态发现、节点 API、任务 CRUD/幂等/取消/重试/事件流、纯路由选择器、
@@ -30,7 +30,9 @@ messages 补齐、定期 `GetTurn` 与无 SSE 时轮询兜底），以及 dispat
 `NodeDispatcher` 按节点选择 `HTTPDispatcher` 或 `platoon.Dispatcher`，
 支持重启对账与取消；以及 hybrid 模式多 platoon 上游 `platoon.upstreams[]`：
 每个上游独立 endpoint/token/default_to/timeout/poll 与虚拟节点，按能力池路由并
-由 `NodeDispatcher` 对账/取消到对应上游。
+由 `NodeDispatcher` 对账/取消到对应上游；以及 Prometheus 指标语义规范化：
+counter/gauge/histogram 分离渲染（gauge 为单值）、直方图累计有限桶 +
+`le="+Inf"`/sum/count、`# TYPE` 声明与标签转义。
 
 仍需后续工作项补齐的部分包括：物理迁移（workspace/runtime session）、
 真机 Termux 回归。接口与约束以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准，
@@ -65,5 +67,6 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 [`docs/coordinator/18-auto-migration.md`](docs/coordinator/18-auto-migration.md)、
 [`docs/coordinator/19-sse-streaming.md`](docs/coordinator/19-sse-streaming.md)、
 [`docs/coordinator/20-runtime-config.md`](docs/coordinator/20-runtime-config.md)、
-[`docs/coordinator/21-hybrid-platoon-routing.md`](docs/coordinator/21-hybrid-platoon-routing.md) 与
-[`docs/coordinator/22-multi-platoon-upstreams.md`](docs/coordinator/22-multi-platoon-upstreams.md)。
+[`docs/coordinator/21-hybrid-platoon-routing.md`](docs/coordinator/21-hybrid-platoon-routing.md)、
+[`docs/coordinator/22-multi-platoon-upstreams.md`](docs/coordinator/22-multi-platoon-upstreams.md) 与
+[`docs/coordinator/23-prometheus-metrics.md`](docs/coordinator/23-prometheus-metrics.md)。

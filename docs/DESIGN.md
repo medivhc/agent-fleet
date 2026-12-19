@@ -2016,6 +2016,11 @@ fleet_retry_total{reason="..."}
 fleet_migration_total{mode="logical",result="..."}
 ```
 
+`internal/obs/prometheus.go` 区分 counter/gauge/histogram 渲染：gauge 输出单值；
+histogram 输出累计有限桶、`le="+Inf"`（等于 `_count`）、`_count`/`_sum` 与
+`# TYPE` 声明，标签值按 Prometheus 规则转义（W-23，见
+[`docs/coordinator/23-prometheus-metrics.md`](coordinator/23-prometheus-metrics.md)）。
+
 ### 12.8 platoon 互通（W-14）
 
 - **platoon 作为执行器**：fleet 的 `runtime/platoon` 适配器调用 platoon HTTP：
