@@ -4,11 +4,13 @@
 package agentruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,6 +114,45 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 	return nil
 }
 
+// doJSON sends a JSON request with an optional Idempotency-Key header and
+// decodes the response body. Non-2xx responses become runtime.HTTPError.
+func (c *Client) doJSON(ctx context.Context, method, path, idempotencyKey string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return fmt.Errorf("encode body: %w", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := c.request(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return decodeHTTPError(resp)
+	}
+	if out == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
 // decodeHTTPError maps the runtime error envelope (§8.6) onto runtime.HTTPError.
 func decodeHTTPError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
@@ -129,16 +170,33 @@ func decodeHTTPError(resp *http.Response) error {
 	return &out
 }
 
-func (c *Client) CreateSession(context.Context, runtime.CreateSessionRequest) (runtime.Session, error) {
-	return runtime.Session{}, fmt.Errorf("agentruntime.CreateSession: %w", domain.ErrNotImplemented)
+// CreateSession calls POST /v1/sessions.
+func (c *Client) CreateSession(ctx context.Context, in runtime.CreateSessionRequest) (runtime.Session, error) {
+	var out runtime.Session
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/sessions", "", in, &out); err != nil {
+		return runtime.Session{}, fmt.Errorf("agentruntime.CreateSession: %w", err)
+	}
+	return out, nil
 }
 
-func (c *Client) GetSession(context.Context, string) (runtime.Session, error) {
-	return runtime.Session{}, fmt.Errorf("agentruntime.GetSession: %w", domain.ErrNotImplemented)
+// GetSession calls GET /v1/sessions/{id}.
+func (c *Client) GetSession(ctx context.Context, id string) (runtime.Session, error) {
+	var out runtime.Session
+	if err := c.getJSON(ctx, "/v1/sessions/"+id, &out); err != nil {
+		return runtime.Session{}, fmt.Errorf("agentruntime.GetSession: %w", err)
+	}
+	return out, nil
 }
 
-func (c *Client) SubmitTurn(context.Context, string, string, string) (runtime.Turn, error) {
-	return runtime.Turn{}, fmt.Errorf("agentruntime.SubmitTurn: %w", domain.ErrNotImplemented)
+// SubmitTurn calls POST /v1/sessions/{id}/turns with the caller's
+// Idempotency-Key header so retries of the same attempt reuse the turn.
+func (c *Client) SubmitTurn(ctx context.Context, sessionID, input, idempotencyKey string) (runtime.Turn, error) {
+	var out runtime.Turn
+	body := map[string]string{"input": input}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/sessions/"+sessionID+"/turns", idempotencyKey, body, &out); err != nil {
+		return runtime.Turn{}, fmt.Errorf("agentruntime.SubmitTurn: %w", err)
+	}
+	return out, nil
 }
 
 func (c *Client) GetTurn(context.Context, string, string) (runtime.Turn, error) {
@@ -149,16 +207,80 @@ func (c *Client) ListTurns(context.Context, string, int64, int) ([]runtime.Turn,
 	return nil, 0, fmt.Errorf("agentruntime.ListTurns: %w", domain.ErrNotImplemented)
 }
 
-func (c *Client) ListMessages(context.Context, string, int64, int) ([]runtime.Message, int64, error) {
-	return nil, 0, fmt.Errorf("agentruntime.ListMessages: %w", domain.ErrNotImplemented)
+// ListMessages calls GET /v1/sessions/{id}/messages?after_seq=&limit= and
+// accepts either {"messages":[...],"next_after_seq":n} or a bare array.
+func (c *Client) ListMessages(ctx context.Context, sessionID string, afterSeq int64, limit int) ([]runtime.Message, int64, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	path := "/v1/sessions/" + sessionID + "/messages?after_seq=" +
+		strconv.FormatInt(afterSeq, 10) + "&limit=" + strconv.Itoa(limit)
+	req, err := c.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListMessages: %w", err)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListMessages: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, 0, decodeHTTPError(resp)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListMessages: read: %w", err)
+	}
+	var envelope struct {
+		Messages     []runtime.Message `json:"messages"`
+		Items        []runtime.Message `json:"items"`
+		NextAfterSeq int64             `json:"next_after_seq"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && (envelope.Messages != nil || envelope.Items != nil || envelope.NextAfterSeq > 0) {
+		msgs := envelope.Messages
+		if msgs == nil {
+			msgs = envelope.Items
+		}
+		next := envelope.NextAfterSeq
+		if next == 0 {
+			for _, m := range msgs {
+				if m.Seq > next {
+					next = m.Seq
+				}
+			}
+			if next > 0 {
+				next++
+			}
+		}
+		return msgs, next, nil
+	}
+	var flat []runtime.Message
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return nil, 0, fmt.Errorf("agentruntime.ListMessages: decode: %w", err)
+	}
+	var next int64
+	for _, m := range flat {
+		if m.Seq >= next {
+			next = m.Seq + 1
+		}
+	}
+	return flat, next, nil
 }
 
 func (c *Client) Events(context.Context, string, int64) (<-chan runtime.Event, error) {
 	return nil, fmt.Errorf("agentruntime.Events: %w", domain.ErrNotImplemented)
 }
 
-func (c *Client) Cancel(context.Context, string) (int, error) {
-	return 0, fmt.Errorf("agentruntime.Cancel: %w", domain.ErrNotImplemented)
+// Cancel calls POST /v1/sessions/{id}/cancel and returns the number of
+// cancelled running+queued turns reported by the node.
+func (c *Client) Cancel(ctx context.Context, sessionID string) (int, error) {
+	var out struct {
+		Cancelled int `json:"cancelled"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/sessions/"+sessionID+"/cancel", "", nil, &out); err != nil {
+		return 0, fmt.Errorf("agentruntime.Cancel: %w", err)
+	}
+	return out.Cancelled, nil
 }
 
 func (c *Client) Complete(context.Context, string) error {
