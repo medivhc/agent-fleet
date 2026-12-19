@@ -109,6 +109,7 @@ func runCoord(args []string) error {
 		return err
 	}
 	log := obs.NewLogger(os.Stderr, "info")
+	metrics := obs.NewPrometheusMetrics()
 	if err := ensureDataDir(cfg.DataDir); err != nil {
 		return err
 	}
@@ -197,6 +198,7 @@ func runCoord(args []string) error {
 		Discovery: discovery.NewStatic(specs),
 		Runtime:   rtFactory,
 		Audit:     auditRec,
+		Metrics:   metrics,
 		Clock:     clock.System{},
 		NodeTTL:   cfg.NodeTTL.Std(),
 	})
@@ -225,6 +227,7 @@ func runCoord(args []string) error {
 	resSvc := results.New(results.Deps{
 		Store:       db,
 		Clock:       clock.System{},
+		Metrics:     metrics,
 		BaseBackoff: cfg.Retry.BaseBackoff.Std(),
 		MaxBackoff:  cfg.Retry.MaxBackoff.Std(),
 		Jitter:      cfg.Retry.Jitter,
@@ -258,6 +261,7 @@ func runCoord(args []string) error {
 		Dispatcher: dispatcher,
 		Results:    resSvc,
 		Audit:      auditRec,
+		Metrics:    metrics,
 		Clock:      clock.System{},
 		IDs:        id.New(),
 		Logger:     log,
@@ -281,7 +285,7 @@ func runCoord(args []string) error {
 		}
 	}
 
-	handler := api.New(api.Deps{
+	apiServer := api.New(api.Deps{
 		Store:     db,
 		Scheduler: sched,
 		Registry:  reg,
@@ -294,7 +298,10 @@ func runCoord(args []string) error {
 		AuthToken: apiToken,
 		MaxQueue:  cfg.MaxQueue,
 		Logger:    log,
-	}).Handler()
+		Metrics:   metrics,
+	})
+	apiServer.SetHealthState(api.HealthStarting)
+	handler := apiServer.Handler()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
@@ -304,6 +311,7 @@ func runCoord(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
+		apiServer.SetHealthState(api.HealthReady)
 		log.Info("coord listening", "addr", cfg.Listen, "nodes", len(specs), "auth", apiToken != "")
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -318,6 +326,7 @@ func runCoord(args []string) error {
 		return fmt.Errorf("coord: serve: %w", err)
 	case <-ctx.Done():
 	}
+	apiServer.SetHealthState(api.HealthDraining)
 	stop()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace.Std())

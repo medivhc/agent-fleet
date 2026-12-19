@@ -113,6 +113,12 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeMigrationError(w, err)
 		return
 	}
+	if s.deps.Metrics != nil {
+		s.deps.Metrics.Inc("fleet_migration_total", map[string]string{
+			"mode":   string(res.Mode),
+			"result": "ok",
+		})
+	}
 	s.recordAudit(r, "task.handoff", &taskID, &toID, map[string]any{
 		"from_node":    string(fromNode.ID),
 		"to_node":      string(toNode.ID),

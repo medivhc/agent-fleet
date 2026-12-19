@@ -15,7 +15,8 @@ attempt 结果回报、任务级结果/usage 汇聚、父子任务策略、指�
 platoon 来源任务与精简轮询视图、协调者进程锁（Unix `flock` / Windows `LockFileEx`）、
 `doctor` 探测、多节点/故障/崩溃恢复/父子汇聚/platoon e2e 测试与跨平台 CI 矩阵，
 以及 HTTP Bearer 鉴权/token 引导、`X-Request-ID` 与请求日志、审计哈希链（`/v1/audit/verify`）、
-`coordinator_lease` 持久租约与 `max_queue` 队列上限（`503 queue_full`）。
+`coordinator_lease` 持久租约、`max_queue` 队列上限（`503 queue_full`），以及 Prometheus
+指标（`/v1/metrics`）与 `/v1/healthz` 就绪/starting/draining 状态。
 
 仍需后续工作项补齐的部分包括：dispatcher 的 SSE 流式订阅（当前用 `GetTurn`/`ListMessages`
 轮询对账，SSE 客户端已实现并测试）、节点故障自动触发逻辑会话迁移、platoon 适配器的运行时配置接线，
@@ -45,5 +46,6 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 [`docs/coordinator/12-results.md`](docs/coordinator/12-results.md)、
 [`docs/coordinator/13-migration.md`](docs/coordinator/13-migration.md)、
 [`docs/coordinator/14-platoon.md`](docs/coordinator/14-platoon.md)、
-[`docs/coordinator/15-e2e.md`](docs/coordinator/15-e2e.md) 与
-[`docs/coordinator/16-security-audit.md`](docs/coordinator/16-security-audit.md)。
+[`docs/coordinator/15-e2e.md`](docs/coordinator/15-e2e.md)、
+[`docs/coordinator/16-security-audit.md`](docs/coordinator/16-security-audit.md) 与
+[`docs/coordinator/17-observability.md`](docs/coordinator/17-observability.md)。

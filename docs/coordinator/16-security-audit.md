@@ -142,4 +142,5 @@ hash = hex(SHA256(prev_hash || canonical))
 - 节点 offline/quarantined 自动触发逻辑迁移（当前仍需人工 handoff）；
 - platoon 适配器的运行时配置接线；
 - dispatcher 自身的 runtime `GET /v1/sessions/{id}/events` 断线补齐接入；
-- 真机 Termux 回归。
+- 真机 Termux 回归；
+- 指标聚合为真正的 cumulative histogram（当前 bucket 计数为观测值本身，sum/count 正确）。

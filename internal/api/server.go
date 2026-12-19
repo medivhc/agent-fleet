@@ -9,10 +9,12 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 
 	"github.com/medivhc/agent-fleet/internal/audit"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/migration"
+	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/scheduler"
@@ -34,6 +36,7 @@ type Deps struct {
 	AuthToken string
 	MaxQueue  int
 	Logger    *slog.Logger
+	Metrics   obs.Metrics
 }
 
 // Server owns the HTTP routes.
@@ -41,11 +44,14 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 	http http.Handler
+
+	healthMu    sync.Mutex
+	healthState HealthState
 }
 
 // New builds the route table.
 func New(deps Deps) *Server {
-	s := &Server{deps: deps, mux: http.NewServeMux()}
+	s := &Server{deps: deps, mux: http.NewServeMux(), healthState: HealthReady}
 	s.routes()
 	s.http = requestIDMiddleware(requestLogMiddleware(deps.Logger, s.withAuth(s.mux)))
 	return s
@@ -72,14 +78,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/handoff", s.handleHandoff)
 	s.mux.HandleFunc("GET /v1/audit/verify", s.handleAuditVerify)
 	s.mux.HandleFunc("GET /v1/audit/events", s.handleAuditEvents)
+	s.mux.HandleFunc("GET /v1/metrics", s.handleMetrics)
 
 	// Dispatch/reconcile is internal to the scheduler; HTTP exposes commands,
 	// result reports and handoff only.
 	s.mux.HandleFunc("/v1/", s.handleNotImplemented)
-}
-
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
