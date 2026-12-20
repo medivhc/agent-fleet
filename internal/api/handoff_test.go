@@ -203,6 +203,7 @@ func TestHandoffErrors(t *testing.T) {
 		{"missing body", http.MethodPost, path, ``, http.StatusBadRequest, "invalid_request"},
 		{"empty to_node", http.MethodPost, path, `{"to_node":"  "}`, http.StatusBadRequest, "invalid_request"},
 		{"unknown field", http.MethodPost, path, `{"to_node":"node-b","x":1}`, http.StatusBadRequest, "invalid_request"},
+		{"bad mode", http.MethodPost, path, `{"to_node":"node-b","mode":"teleport"}`, http.StatusBadRequest, "invalid_request"},
 		{"unknown task", http.MethodPost, "/v1/tasks/tsk_missing/handoff", `{"to_node":"node-b"}`, http.StatusNotFound, "task_not_found"},
 		{"unknown target", http.MethodPost, path, `{"to_node":"node-zzz"}`, http.StatusNotFound, "target_node_not_found"},
 		{"same node", http.MethodPost, path, `{"to_node":"node-a"}`, http.StatusBadRequest, "same_node"},
@@ -278,4 +279,71 @@ func taskIDFromAttempt(t *testing.T, db *store.DB, attemptID domain.AttemptID) s
 		t.Fatalf("GetAttempt %s: %v", attemptID, err)
 	}
 	return string(a.TaskID)
+}
+
+func TestHandoffPhysicalMode(t *testing.T) {
+	f := newHandoffFixture(t)
+	f.createTaskWithAttempt(t, `{"goal":"fix login","acceptance":"tests pass","capabilities":{"required":{"os":"linux"}}}`, "", "att_1")
+	taskID := taskIDFromAttempt(t, f.db, "att_1")
+
+	rec := doJSON(t, f.srv, http.MethodPost, "/v1/tasks/"+taskID+"/handoff",
+		`{"to_node":"node-b","mode":"physical"}`, nil)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("physical handoff status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Mode           string `json:"mode"`
+		NewSessionID   string `json:"new_session_id"`
+		NewTurnID      string `json:"new_turn_id"`
+		WorkspaceMoved bool   `json:"workspace_moved"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Mode != "physical" || out.NewSessionID == "" || out.NewTurnID == "" || out.WorkspaceMoved {
+		t.Fatalf("physical response = %+v", out)
+	}
+	imported := f.newRT.ImportedSessions()
+	if len(imported) != 1 || imported[0] != out.NewSessionID {
+		t.Fatalf("imported sessions = %v, response = %s", imported, out.NewSessionID)
+	}
+	task, err := f.db.GetTask(context.Background(), domain.TaskID(taskID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Metadata["migration_mode"] != "physical" || task.Metadata["migrated_session_from"] == "" {
+		t.Fatalf("task metadata = %+v", task.Metadata)
+	}
+	migs, err := f.db.ListMigrations(context.Background(), task.ID)
+	if err != nil || len(migs) != 1 || migs[0].Mode != domain.MigrationPhysical {
+		t.Fatalf("migrations = %+v err=%v", migs, err)
+	}
+}
+
+func TestHandoffPhysicalFallsBackToLogical(t *testing.T) {
+	f := newHandoffFixture(t)
+	f.createTaskWithAttempt(t, `{"goal":"fix login","capabilities":{"required":{"os":"linux"}}}`, "", "att_1")
+	taskID := taskIDFromAttempt(t, f.db, "att_1")
+	f.oldRT.SetExportUnsupported(true)
+
+	rec := doJSON(t, f.srv, http.MethodPost, "/v1/tasks/"+taskID+"/handoff",
+		`{"to_node":"node-b","mode":"physical"}`, nil)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("fallback handoff status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Mode != "logical" {
+		t.Fatalf("fallback mode = %q", out.Mode)
+	}
+	if n := len(f.newRT.ImportedSessions()); n != 0 {
+		t.Fatalf("physical import happened despite fallback: %d", n)
+	}
+	if n := len(f.newRT.CreateSessionRequests()); n != 1 {
+		t.Fatalf("logical fallback sessions = %d", n)
+	}
 }

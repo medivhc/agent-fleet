@@ -68,6 +68,7 @@ type Config struct {
 	Nexus         NexusConfig         `json:"nexus"`
 	Dispatcher    DispatcherConfig    `json:"dispatcher"`
 	AutoMigration AutoMigrationConfig `json:"auto_migration"`
+	Migration     MigrationConfig     `json:"migration"`
 	Platoon       PlatoonConfig       `json:"platoon"`
 	Storage       StorageConfig       `json:"storage"`
 }
@@ -87,6 +88,13 @@ type DispatcherConfig struct {
 type AutoMigrationConfig struct {
 	Backoff     Duration `json:"backoff"`
 	MaxFailures int      `json:"max_failures"`
+}
+
+// MigrationConfig selects the default session handoff mode. Physical mode
+// uses the agent-runtime session export/import contract (§10.3) and falls back
+// to logical handoff when a runtime does not implement it.
+type MigrationConfig struct {
+	Mode string `json:"mode"` // logical|physical
 }
 
 // PlatoonConfig configures the outbound platoon executor adapter (§12.8).
@@ -281,6 +289,7 @@ func Default() Config {
 			Backoff:     Duration(5 * time.Second),
 			MaxFailures: 3,
 		},
+		Migration: MigrationConfig{Mode: "logical"},
 		Platoon: PlatoonConfig{
 			HTTPTimeout: Duration(10 * time.Second),
 			Poll: PlatoonPollConfig{
@@ -388,6 +397,10 @@ func (c *Config) normalize() error {
 	c.Storage.IntegrityCheck = strings.ToLower(strings.TrimSpace(c.Storage.IntegrityCheck))
 	if c.Storage.IntegrityCheck == "" {
 		c.Storage.IntegrityCheck = "quick"
+	}
+	c.Migration.Mode = strings.ToLower(strings.TrimSpace(c.Migration.Mode))
+	if c.Migration.Mode == "" {
+		c.Migration.Mode = "logical"
 	}
 	c.Platoon.Endpoint = strings.TrimSpace(c.Platoon.Endpoint)
 	c.Platoon.DefaultTo = strings.TrimSpace(c.Platoon.DefaultTo)
@@ -572,6 +585,11 @@ func (c Config) Validate() error {
 	}
 	if c.AutoMigration.MaxFailures < 1 {
 		add("auto_migration.max_failures must be >= 1")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Migration.Mode)) {
+	case "logical", "physical":
+	default:
+		add("migration.mode must be logical or physical")
 	}
 	if c.Platoon.HTTPTimeout.Std() <= 0 {
 		add("platoon.http_timeout must be > 0")

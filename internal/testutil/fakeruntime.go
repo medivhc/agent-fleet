@@ -30,21 +30,28 @@ type FakeRuntime struct {
 	Server  *httptest.Server
 	Version runtime.RuntimeVersion
 
-	mu             sync.Mutex
-	sessions       map[string]*fakeSession
-	idempotency    map[string]runtime.Turn // sessionID + "|" + Idempotency-Key
-	turnStatus     string
-	failCreate     bool
-	failSubmit     bool
-	sseUnsupported bool
-	ssePaused      bool
-	sseConnections int
-	sseAfterIDs    []int64
-	submitted      []SubmittedTurn
-	cancelCalls    int
-	createInputs   []runtime.CreateSessionRequest
-	usage          domain.Usage
-	closed         bool
+	mu                sync.Mutex
+	sessions          map[string]*fakeSession
+	idempotency       map[string]runtime.Turn // sessionID + "|" + Idempotency-Key
+	turnStatus        string
+	failCreate        bool
+	failSubmit        bool
+	sseUnsupported    bool
+	ssePaused         bool
+	sseConnections    int
+	sseAfterIDs       []int64
+	submitted         []SubmittedTurn
+	cancelCalls       int
+	createInputs      []runtime.CreateSessionRequest
+	usage             domain.Usage
+	exportUnsupported bool
+	importUnsupported bool
+	failExport        bool
+	failImport        bool
+	exports           int
+	imports           []string
+	importIdem        map[string]string
+	closed            bool
 }
 
 type fakeSession struct {
@@ -72,6 +79,7 @@ func NewFakeRuntime(t *testing.T) *FakeRuntime {
 		Version:     runtime.RuntimeVersion{Version: "fake", SchemaVersion: 1},
 		sessions:    make(map[string]*fakeSession),
 		idempotency: make(map[string]runtime.Turn),
+		importIdem:  make(map[string]string),
 		turnStatus:  "running",
 	}
 	mux := http.NewServeMux()
@@ -82,7 +90,9 @@ func NewFakeRuntime(t *testing.T) *FakeRuntime {
 		writeJSON(w, http.StatusOK, f.Version)
 	})
 	mux.HandleFunc("POST /v1/sessions", f.handleCreateSession)
+	mux.HandleFunc("POST /v1/sessions/import", f.handleImportSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", f.handleGetSession)
+	mux.HandleFunc("GET /v1/sessions/{id}/export", f.handleExportSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", f.handleSubmitTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/turns", f.handleListTurns)
 	mux.HandleFunc("GET /v1/sessions/{id}/turns/{turn_id}", f.handleGetTurn)
@@ -244,6 +254,49 @@ func (f *FakeRuntime) SetFailSubmitTurn(fail bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failSubmit = fail
+}
+
+// SetExportUnsupported makes GET /v1/sessions/{id}/export return 501 so tests
+// can exercise the "runtime has no physical migration" path.
+func (f *FakeRuntime) SetExportUnsupported(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exportUnsupported = v
+}
+
+// SetImportUnsupported makes POST /v1/sessions/import return 501.
+func (f *FakeRuntime) SetImportUnsupported(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.importUnsupported = v
+}
+
+// SetFailExport makes GET /v1/sessions/{id}/export return 500 until cleared.
+func (f *FakeRuntime) SetFailExport(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failExport = v
+}
+
+// SetFailImport makes POST /v1/sessions/import return 500 until cleared.
+func (f *FakeRuntime) SetFailImport(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failImport = v
+}
+
+// ExportCalls returns how many successful export requests the fake served.
+func (f *FakeRuntime) ExportCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.exports
+}
+
+// ImportedSessions returns the session ids created by import, in order.
+func (f *FakeRuntime) ImportedSessions() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.imports...)
 }
 
 // Sessions returns the sessions created or seeded, ordered by id.
@@ -453,6 +506,100 @@ func (f *FakeRuntime) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.session)
+}
+
+// handleExportSession models GET /v1/sessions/{id}/export (§10.3). The bundle
+// is a snapshot of the fake session: session metadata, messages, turns, usage
+// and a shared workspace reference.
+func (f *FakeRuntime) handleExportSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.exportUnsupported {
+		writeErr(w, http.StatusNotImplemented, "not_implemented", "session export is not implemented", false)
+		return
+	}
+	s, ok := f.sessions[id]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	if f.failExport {
+		writeErr(w, http.StatusInternalServerError, "internal_error", "export failed", true)
+		return
+	}
+	f.exports++
+	bundle := runtime.SessionBundle{
+		Version:  runtime.SessionBundleVersion,
+		Session:  s.session,
+		Messages: append([]runtime.Message(nil), s.messages...),
+		Turns:    append([]runtime.Turn(nil), s.turns...),
+		Usage:    s.session.Usage,
+		Workspace: runtime.WorkspaceBundle{
+			Mode: "shared",
+			Ref:  s.session.Workspace,
+		},
+	}
+	if s.session.Metadata != nil {
+		bundle.TaskID = s.session.Metadata["task_id"]
+		bundle.SourceNode = s.session.Metadata["node_id"]
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+// handleImportSession models POST /v1/sessions/import (§10.3): atomic create
+// from a bundle, idempotent per Idempotency-Key, returning the new session id.
+func (f *FakeRuntime) handleImportSession(w http.ResponseWriter, r *http.Request) {
+	var bundle runtime.SessionBundle
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&bundle); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "decode body: "+err.Error(), false)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.importUnsupported {
+		writeErr(w, http.StatusNotImplemented, "not_implemented", "session import is not implemented", false)
+		return
+	}
+	if f.failImport {
+		writeErr(w, http.StatusInternalServerError, "internal_error", "import failed", true)
+		return
+	}
+	if bundle.Version < 1 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "bundle version is required", false)
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if key != "" {
+		if id, ok := f.importIdem[key]; ok {
+			writeJSON(w, http.StatusOK, map[string]string{"id": id})
+			return
+		}
+	}
+	id := fmt.Sprintf("ses_%d", fakeIDSeq.Add(1))
+	sess := bundle.Session
+	sess.ID = id
+	sess.Status = "running"
+	if sess.Usage.TotalTokens == 0 && bundle.Usage.TotalTokens != 0 {
+		sess.Usage = bundle.Usage
+	}
+	if sess.Metadata == nil {
+		sess.Metadata = map[string]string{}
+	}
+	sess.Metadata["imported_from"] = bundle.SourceNode
+	fs := &fakeSession{
+		session:    sess,
+		messages:   append([]runtime.Message(nil), bundle.Messages...),
+		turns:      append([]runtime.Turn(nil), bundle.Turns...),
+		notify:     make(chan struct{}),
+		streamDrop: make(chan struct{}),
+	}
+	f.sessions[id] = fs
+	f.imports = append(f.imports, id)
+	if key != "" {
+		f.importIdem[key] = id
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 }
 
 func (f *FakeRuntime) handleSubmitTurn(w http.ResponseWriter, r *http.Request) {

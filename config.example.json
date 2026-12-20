@@ -37,6 +37,9 @@
     "backoff": "5s",
     "max_failures": 3
   },
+  "migration": {
+    "mode": "logical"
+  },
   "storage": {
     "cleanup_interval": "10m",
     "idempotency_sweep_interval": "10m",

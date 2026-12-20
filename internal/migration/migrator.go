@@ -40,9 +40,12 @@ var (
 
 // Options carries injected clock and ID generator. Zero values fall back to
 // wall clock and a timestamp-based id so tests and callers stay explicit.
+// Mode selects the default migration mode (logical unless physical is
+// explicitly configured); a Plan can still be overridden per request.
 type Options struct {
 	Clock domain.Clock
 	IDs   domain.IDGenerator
+	Mode  domain.MigrationMode
 }
 
 // Plan is the concrete handoff decision for one task.
@@ -82,16 +85,21 @@ type migrator struct {
 	runtime runtime.RuntimeFactory
 	clock   domain.Clock
 	ids     domain.IDGenerator
+	mode    domain.MigrationMode
 }
 
 var _ Migrator = (*migrator)(nil)
 
-// New returns the logical migrator.
+// New returns the migrator. It implements logical handoff and the §10.3
+// physical path when the runtime supports session export/import.
 func New(st store.Store, rt runtime.RuntimeFactory, opts ...Options) Migrator {
-	m := &migrator{store: st, runtime: rt, clock: systemClock{}}
+	m := &migrator{store: st, runtime: rt, clock: systemClock{}, mode: domain.MigrationLogical}
 	if len(opts) > 0 {
 		m.clock = opts[0].Clock
 		m.ids = opts[0].IDs
+		if opts[0].Mode == domain.MigrationPhysical {
+			m.mode = domain.MigrationPhysical
+		}
 	}
 	if m.clock == nil {
 		m.clock = systemClock{}
@@ -146,7 +154,7 @@ func (m *migrator) Plan(ctx context.Context, t domain.Task, from, to domain.Node
 	}
 
 	return Plan{
-		Mode:        domain.MigrationLogical,
+		Mode:        m.mode,
 		MigrationID: domain.MigrationID(m.ids.New(domain.PrefixMigrate)),
 		TaskID:      t.ID,
 		AttemptID:   old.ID,
@@ -170,10 +178,12 @@ func (m *migrator) Execute(ctx context.Context, p Plan) (Result, error) {
 		return Result{}, fmt.Errorf("migration.Execute %s: %w", p.TaskID, ErrSameNode)
 	}
 	if p.Mode == "" {
-		p.Mode = domain.MigrationLogical
+		p.Mode = m.mode
 	}
-	if p.Mode != domain.MigrationLogical {
-		return Result{}, fmt.Errorf("migration.Execute %s: mode %s is not supported in MVP: %w", p.TaskID, p.Mode, domain.ErrNotImplemented)
+	switch p.Mode {
+	case domain.MigrationLogical, domain.MigrationPhysical:
+	default:
+		return Result{}, fmt.Errorf("migration.Execute %s: unknown mode %q: %w", p.TaskID, p.Mode, domain.ErrNotImplemented)
 	}
 	if p.MigrationID == "" {
 		p.MigrationID = domain.MigrationID(m.ids.New(domain.PrefixMigrate))
@@ -289,30 +299,95 @@ func (m *migrator) Execute(ctx context.Context, p Plan) (Result, error) {
 		return Result{}, cause
 	}
 
-	// Best-effort extraction of the old transcript + session metadata.
-	mig.State = domain.MigrationExtracting
-	mig.UpdatedAt = m.clock.Now().UTC()
-	if err := m.store.UpdateMigration(ctx, mig); err != nil {
-		return Result{}, err
-	}
-	handoffInput, summaryRef, oldSession, err := m.buildHandoff(ctx, t, p, oldAttempt)
-	if err != nil {
-		return fail(err)
-	}
-	mig.BundleRef = summaryRef
-
-	// Seed: create a new session and submit the handoff turn on the target.
-	mig.State = domain.MigrationSeeding
-	mig.UpdatedAt = m.clock.Now().UTC()
-	if err := m.store.UpdateMigration(ctx, mig); err != nil {
-		return Result{}, err
-	}
 	newNo := t.Attempts
 	if oldAttempt.Number > newNo {
 		newNo = oldAttempt.Number
 	}
 	newNo++
 	idemKey := fmt.Sprintf("%s:%d:migrate", t.ID, newNo)
+
+	seeded, err := m.seed(ctx, t, p, oldAttempt, target, targetClient, &mig, idemKey)
+	if err != nil {
+		return fail(err)
+	}
+	p.Mode = seeded.mode
+	mig.Mode = seeded.mode
+
+	// Commit atomically after normalizing the task to running. The task may
+	// change between Execute's initial read and commit (for example the old
+	// dispatcher reporting the attempt lost after the node disappears), so
+	// retry the CAS against a fresh task snapshot when the handoff is still
+	// valid instead of misclassifying the benign race as a failed migration.
+	newAttemptID := domain.AttemptID(m.ids.New(domain.PrefixAttempt))
+	committed, err := m.commitHandoff(ctx, t, oldAttempt, mig, newAttemptID, newNo,
+		idemKey, seeded.sessionID, seeded.turnID, p.From, p.To, fail)
+	if err != nil {
+		return Result{}, err
+	}
+	_ = committed
+	return Result{
+		MigrationID:    mig.ID,
+		NewAttemptID:   newAttemptID,
+		NewAttemptNo:   newNo,
+		NewSessionID:   seeded.sessionID,
+		NewTurnID:      seeded.turnID,
+		Mode:           mig.Mode,
+		WorkspaceMoved: seeded.workspaceMoved,
+	}, nil
+}
+
+// seededSession is the target-side session/turn produced by either migration
+// mode. mode differs from the plan only when physical falls back to logical.
+type seededSession struct {
+	mode           domain.MigrationMode
+	sessionID      string
+	turnID         string
+	workspaceMoved bool
+}
+
+// seed runs the extract/seed/verify phases. Physical migration falls back to
+// logical only when the runtime does not implement export/import (§10.3);
+// real runtime failures remain failures.
+func (m *migrator) seed(ctx context.Context, t domain.Task, p Plan, oldAttempt domain.Attempt,
+	target domain.Node, targetClient runtime.RuntimeClient, mig *domain.Migration, idemKey string) (seededSession, error) {
+
+	if p.Mode == domain.MigrationPhysical {
+		out, err := m.seedPhysical(ctx, t, p, oldAttempt, targetClient, mig, idemKey)
+		if err == nil {
+			return out, nil
+		}
+		if !errors.Is(err, runtime.ErrPhysicalUnsupported) {
+			return seededSession{}, err
+		}
+		p.Mode = domain.MigrationLogical
+		mig.Mode = domain.MigrationLogical
+		mig.BundleRef = ""
+		mig.LastError = ""
+	}
+	return m.seedLogical(ctx, t, p, oldAttempt, target, targetClient, mig, idemKey)
+}
+
+// seedLogical is the W-13 logical handoff: bounded transcript extraction, a
+// new session on the target and a handoff turn.
+func (m *migrator) seedLogical(ctx context.Context, t domain.Task, p Plan, oldAttempt domain.Attempt,
+	target domain.Node, targetClient runtime.RuntimeClient, mig *domain.Migration, idemKey string) (seededSession, error) {
+
+	mig.State = domain.MigrationExtracting
+	mig.UpdatedAt = m.clock.Now().UTC()
+	if err := m.store.UpdateMigration(ctx, *mig); err != nil {
+		return seededSession{}, err
+	}
+	handoffInput, summaryRef, oldSession, err := m.buildHandoff(ctx, t, p, oldAttempt)
+	if err != nil {
+		return seededSession{}, err
+	}
+	mig.BundleRef = summaryRef
+
+	mig.State = domain.MigrationSeeding
+	mig.UpdatedAt = m.clock.Now().UTC()
+	if err := m.store.UpdateMigration(ctx, *mig); err != nil {
+		return seededSession{}, err
+	}
 	provider := firstNonEmpty(oldSession.Provider, t.Metadata["provider"], target.Labels["provider"], "openai")
 	model := firstNonEmpty(oldSession.Model, t.Metadata["model"], target.Labels["model"], firstCSV(target.Capabilities["models"]))
 	workspace := firstNonEmpty(target.Labels["workspace"], target.Labels["default_workspace"],
@@ -330,50 +405,159 @@ func (m *migrator) Execute(ctx context.Context, p Plan) (Result, error) {
 		},
 	})
 	if err != nil {
-		return fail(fmt.Errorf("migration.Execute %s: create session: %w", t.ID, err))
+		return seededSession{}, fmt.Errorf("migration.Execute %s: create session: %w", t.ID, err)
 	}
 	if session.ID == "" {
-		return fail(fmt.Errorf("migration.Execute %s: target returned an empty session id", t.ID))
+		return seededSession{}, fmt.Errorf("migration.Execute %s: target returned an empty session id", t.ID)
 	}
 	turn, err := targetClient.SubmitTurn(ctx, session.ID, handoffInput, idemKey)
 	if err != nil {
-		return fail(fmt.Errorf("migration.Execute %s: submit handoff turn: %w", t.ID, err))
+		return seededSession{}, fmt.Errorf("migration.Execute %s: submit handoff turn: %w", t.ID, err)
 	}
 	if turn.ID == "" {
-		return fail(fmt.Errorf("migration.Execute %s: target returned an empty turn id", t.ID))
+		return seededSession{}, fmt.Errorf("migration.Execute %s: target returned an empty turn id", t.ID)
 	}
 
-	// Verify: submit succeeded and the turn is not terminal-failed.
 	mig.State = domain.MigrationVerifying
 	mig.UpdatedAt = m.clock.Now().UTC()
-	if err := m.store.UpdateMigration(ctx, mig); err != nil {
-		return Result{}, err
+	if err := m.store.UpdateMigration(ctx, *mig); err != nil {
+		return seededSession{}, err
 	}
 	if turn.Status == "failed" || turn.Status == "cancelled" {
-		return fail(fmt.Errorf("migration.Execute %s: handoff turn %s ended %s", t.ID, turn.ID, turn.Status))
+		return seededSession{}, fmt.Errorf("migration.Execute %s: handoff turn %s ended %s", t.ID, turn.ID, turn.Status)
+	}
+	return seededSession{
+		mode:      domain.MigrationLogical,
+		sessionID: session.ID,
+		turnID:    turn.ID,
+	}, nil
+}
+
+// seedPhysical is the §10.3 V2 path: export the old session as an opaque
+// bundle, let the target runtime import it atomically, then submit a short
+// continuation turn. Fleet never writes the runtime database or unpacks the
+// workspace archive; it only passes references.
+func (m *migrator) seedPhysical(ctx context.Context, t domain.Task, p Plan, oldAttempt domain.Attempt,
+	targetClient runtime.RuntimeClient, mig *domain.Migration, idemKey string) (seededSession, error) {
+
+	sessionID := firstNonEmpty(t.RuntimeSessionID, oldAttempt.RuntimeSessionID, p.Session)
+	if m.runtime == nil || sessionID == "" {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: physical source unavailable: %w", t.ID, runtime.ErrPhysicalUnsupported)
+	}
+	fromNode, err := m.store.GetNode(ctx, p.From)
+	if err != nil {
+		fromNode = domain.Node{ID: p.From, Endpoint: "http://" + string(p.From) + ".internal"}
+	}
+	srcClient, err := m.runtime.ForNode(ctx, fromNode)
+	if err != nil {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: source client: %w", t.ID, err)
+	}
+	exporter, ok := srcClient.(runtime.SessionTransfer)
+	if !ok {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: source %s: %w", t.ID, p.From, runtime.ErrPhysicalUnsupported)
+	}
+	importer, ok := targetClient.(runtime.SessionTransfer)
+	if !ok {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: target %s: %w", t.ID, p.To, runtime.ErrPhysicalUnsupported)
 	}
 
-	// Commit atomically after normalizing the task to running. The task may
-	// change between Execute's initial read and commit (for example the old
-	// dispatcher reporting the attempt lost after the node disappears), so
-	// retry the CAS against a fresh task snapshot when the handoff is still
-	// valid instead of misclassifying the benign race as a failed migration.
-	newAttemptID := domain.AttemptID(m.ids.New(domain.PrefixAttempt))
-	committed, err := m.commitHandoff(ctx, t, oldAttempt, mig, newAttemptID, newNo,
-		idemKey, session.ID, turn.ID, p.From, p.To, fail)
-	if err != nil {
-		return Result{}, err
+	mig.State = domain.MigrationExtracting
+	mig.UpdatedAt = m.clock.Now().UTC()
+	if err := m.store.UpdateMigration(ctx, *mig); err != nil {
+		return seededSession{}, err
 	}
-	_ = committed
-	return Result{
-		MigrationID:    mig.ID,
-		NewAttemptID:   newAttemptID,
-		NewAttemptNo:   newNo,
-		NewSessionID:   session.ID,
-		NewTurnID:      turn.ID,
-		Mode:           mig.Mode,
-		WorkspaceMoved: false,
+	bundle, err := exporter.ExportSession(ctx, sessionID)
+	if err != nil {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: export session %s: %w", t.ID, sessionID, err)
+	}
+	if bundle.Version == 0 {
+		bundle.Version = runtime.SessionBundleVersion
+	}
+	if bundle.TaskID == "" {
+		bundle.TaskID = string(t.ID)
+	}
+	if bundle.SourceNode == "" {
+		bundle.SourceNode = string(p.From)
+	}
+	// §10.3: freeze the old session after the snapshot, best effort (the
+	// source node may already be gone).
+	_, _ = srcClient.Cancel(ctx, sessionID)
+	wsMode := bundle.Workspace.Mode
+	if wsMode == "" {
+		wsMode = "none"
+	}
+	// Record that an export happened even if the later import fails.
+	mig.BundleRef = fmt.Sprintf("physical:export:%s:workspace=%s", sessionID, wsMode)
+
+	mig.State = domain.MigrationSeeding
+	mig.UpdatedAt = m.clock.Now().UTC()
+	if err := m.store.UpdateMigration(ctx, *mig); err != nil {
+		return seededSession{}, err
+	}
+	imported, err := importer.ImportSession(ctx, bundle, idemKey+":import")
+	if err != nil {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: import session: %w", t.ID, err)
+	}
+	if imported.ID == "" {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: target returned an empty imported session id", t.ID)
+	}
+	turn, err := targetClient.SubmitTurn(ctx, imported.ID, physicalContinuationPrompt(t, p, bundle), idemKey)
+	if err != nil {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: submit continuation turn: %w", t.ID, err)
+	}
+	if turn.ID == "" {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: target returned an empty turn id", t.ID)
+	}
+
+	mig.State = domain.MigrationVerifying
+	mig.UpdatedAt = m.clock.Now().UTC()
+	if err := m.store.UpdateMigration(ctx, *mig); err != nil {
+		return seededSession{}, err
+	}
+	if turn.Status == "failed" || turn.Status == "cancelled" {
+		return seededSession{}, fmt.Errorf("migration.Execute %s: continuation turn %s ended %s", t.ID, turn.ID, turn.Status)
+	}
+
+	ref := fmt.Sprintf("physical:session:%s->%s:workspace=%s", sessionID, imported.ID, wsMode)
+	if bundle.Workspace.SHA256 != "" {
+		ref += ":sha256=" + shortDigest(bundle.Workspace.SHA256)
+	}
+	mig.BundleRef = ref
+	return seededSession{
+		mode:           domain.MigrationPhysical,
+		sessionID:      imported.ID,
+		turnID:         turn.ID,
+		workspaceMoved: wsMode == "archive" && bundle.Workspace.Ref != "",
 	}, nil
+}
+
+// physicalContinuationPrompt is short on purpose: the imported bundle already
+// carries the full conversation, so only the task framing is restated.
+func physicalContinuationPrompt(t domain.Task, p Plan, bundle runtime.SessionBundle) string {
+	var b strings.Builder
+	b.WriteString("会话已物理迁移到本节点（" + string(p.From) + " → " + string(p.To) + "）。\n")
+	b.WriteString("任务目标：" + t.Goal + "\n")
+	if t.Acceptance != "" {
+		b.WriteString("验收标准：" + t.Acceptance + "\n")
+	}
+	switch bundle.Workspace.Mode {
+	case "shared":
+		b.WriteString("工作区通过共享存储可用（引用：" + bundle.Workspace.Ref + "）。\n")
+	case "archive":
+		b.WriteString("工作区已随会话归档迁移（引用：" + bundle.Workspace.Ref + "）。\n")
+	}
+	if t.LastError != nil {
+		b.WriteString(fmt.Sprintf("最近错误：%s: %s\n", t.LastError.Code, t.LastError.Message))
+	}
+	b.WriteString("请从当前状态继续；不要重复已完成的副作用。\n")
+	return b.String()
+}
+
+func shortDigest(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
 }
 
 // commitHandoff normalizes task state and commits the migration transaction,
@@ -456,8 +640,8 @@ func (m *migrator) commitHandoff(ctx context.Context, task domain.Task, oldAttem
 		if !migratingEvent {
 			if _, aerr := m.store.AppendTaskEvent(ctx, domain.TaskEvent{
 				TaskID: t.ID, Type: domain.EventTaskMigrating,
-				Payload: []byte(fmt.Sprintf(`{"migration_id":%q,"from_node":%q,"to_node":%q,"old_attempt":%d}`,
-					string(mig.ID), string(fromNode), string(toNode), oldAttempt.Number)),
+				Payload: []byte(fmt.Sprintf(`{"migration_id":%q,"mode":%q,"from_node":%q,"to_node":%q,"old_attempt":%d}`,
+					string(mig.ID), string(mig.Mode), string(fromNode), string(toNode), oldAttempt.Number)),
 				CreatedAt: m.clock.Now().UTC(),
 			}); aerr != nil {
 				return domain.Task{}, mustFail(fail, fmt.Errorf("migration.Execute %s: migrating event: %w", t.ID, aerr))
@@ -504,6 +688,13 @@ func (m *migrator) commitHandoff(ctx context.Context, task domain.Task, oldAttem
 				}
 				task.Metadata["migrated_from"] = string(fromNode)
 				task.Metadata["migrated_at"] = now.Format(time.RFC3339)
+				if mig.Mode == domain.MigrationPhysical {
+					task.Metadata["migration_mode"] = string(domain.MigrationPhysical)
+					task.Metadata["migrated_session_to"] = sessionID
+					if oldAttempt.RuntimeSessionID != "" {
+						task.Metadata["migrated_session_from"] = oldAttempt.RuntimeSessionID
+					}
+				}
 				return nil
 			},
 		})
@@ -534,9 +725,10 @@ func mustFail(fail func(error) (Result, error), cause error) error {
 // attempt, resolving the new attempt via its deterministic idempotency key.
 func (m *migrator) replay(ctx context.Context, taskID domain.TaskID, old domain.Attempt, done domain.Migration) (Result, error) {
 	res := Result{
-		MigrationID: done.ID,
-		Mode:        done.Mode,
-		Reused:      true,
+		MigrationID:    done.ID,
+		Mode:           done.Mode,
+		WorkspaceMoved: strings.Contains(done.BundleRef, "workspace=archive"),
+		Reused:         true,
 	}
 	attempts, err := m.store.ListAttempts(ctx, taskID)
 	if err != nil {

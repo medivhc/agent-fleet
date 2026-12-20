@@ -459,3 +459,22 @@ func TestStorageConfigDefaultsOverridesAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationModeConfig(t *testing.T) {
+	cfg := Default()
+	if cfg.Migration.Mode != "logical" {
+		t.Fatalf("default migration mode = %q", cfg.Migration.Mode)
+	}
+	path := writeConfig(t, `{"migration": {"mode": " Physical "}}`)
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Migration.Mode != "physical" {
+		t.Fatalf("migration mode = %q", loaded.Migration.Mode)
+	}
+	bad := writeConfig(t, `{"migration": {"mode": "teleport"}}`)
+	if _, err := Load(bad); err == nil {
+		t.Fatal("expected invalid migration mode to fail")
+	}
+}

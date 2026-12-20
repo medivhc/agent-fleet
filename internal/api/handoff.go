@@ -10,11 +10,13 @@ import (
 
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/migration"
+	"github.com/medivhc/agent-fleet/internal/runtime"
 )
 
 type handoffRequest struct {
 	ToNode   string `json:"to_node"`
 	FromNode string `json:"from_node,omitempty"`
+	Mode     string `json:"mode,omitempty"` // logical|physical; empty keeps the migrator default
 }
 
 // handleHandoff implements POST /v1/tasks/{id}/handoff (§10.4/§12.2): force a
@@ -58,6 +60,17 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	toID := domain.NodeID(strings.TrimSpace(req.ToNode))
 	if toID == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "to_node is required", false)
+		return
+	}
+	mode := ""
+	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+	case "":
+	case string(domain.MigrationLogical):
+		mode = string(domain.MigrationLogical)
+	case string(domain.MigrationPhysical):
+		mode = string(domain.MigrationPhysical)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "mode must be logical or physical", false)
 		return
 	}
 
@@ -107,6 +120,9 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeMigrationError(w, err)
 		return
+	}
+	if mode != "" {
+		plan.Mode = domain.MigrationMode(mode)
 	}
 	res, err := s.deps.Migrator.Execute(r.Context(), plan)
 	if err != nil {
@@ -175,6 +191,8 @@ func writeMigrationError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "invalid_transition", err.Error(), false)
 	case errors.Is(err, domain.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", err.Error(), true)
+	case errors.Is(err, runtime.ErrPhysicalUnsupported):
+		writeError(w, http.StatusNotImplemented, "physical_migration_unsupported", err.Error(), false)
 	case errors.Is(err, domain.ErrNotImplemented):
 		writeError(w, http.StatusNotImplemented, "not_implemented", err.Error(), false)
 	default:

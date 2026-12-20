@@ -251,6 +251,7 @@ func runCoord(args []string) error {
 	migrator := migration.New(db, rtFactory, migration.Options{
 		Clock: clock.System{},
 		IDs:   id.New(),
+		Mode:  domain.MigrationMode(cfg.Migration.Mode),
 	})
 
 	router := routing.New(routing.Options{
@@ -403,6 +404,11 @@ func runDoctor(args []string) error {
 		cfg.Dispatcher.FallbackPollInterval.Std(), cfg.Dispatcher.ProgressThrottle.Std())
 	fmt.Printf("auto_migration: backoff=%s max_failures=%d\n",
 		cfg.AutoMigration.Backoff.Std(), cfg.AutoMigration.MaxFailures)
+	physical := "unsupported"
+	if cfg.Migration.Mode == "physical" {
+		physical = "requested (runtime export/import required)"
+	}
+	fmt.Printf("migration: mode=%s physical_migration=%s\n", cfg.Migration.Mode, physical)
 	fmt.Printf("storage: cleanup=%s idem_sweep=%s event_retention=%s task_retention=%s batch=%d wal_checkpoint=%s integrity=%s archive_dir=%s\n",
 		cfg.Storage.CleanupInterval.Std(), cfg.Storage.IdempotencySweepInterval.Std(),
 		cfg.Storage.TaskEventRetention.Std(), cfg.Storage.TerminalTaskRetention.Std(),

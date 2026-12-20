@@ -155,3 +155,11 @@
   `turn.started` SSE 需随 scheduler SSE 对账一起接入。
 - **V2 物理迁移**：workspace 归档/导入与会话 export/import 未实现，
   `Migrator` 只支持 `logical`。
+
+## 7. W-29 补记：V2 物理迁移
+
+§10.3 的 fleet 侧物理迁移已实现（W-29）：`SessionBundle`/`WorkspaceBundle` 契约、
+agent-runtime export/import 客户端、`migration.mode=physical` 配置与 handoff
+`mode` 覆盖、Migrator 物理执行路径（导出→冻结→导入→继续 turn→原子提交），
+运行时缺少 export/import 时回退本文的逻辑迁移。实现说明见
+[`29-physical-migration.md`](29-physical-migration.md)。

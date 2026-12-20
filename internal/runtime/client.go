@@ -6,10 +6,15 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/medivhc/agent-fleet/internal/domain"
 )
+
+// ErrPhysicalUnsupported marks a runtime that does not implement the §10.3
+// session export/import endpoints. Callers keep the logical handoff path.
+var ErrPhysicalUnsupported = errors.New("agent-runtime: physical session migration unsupported")
 
 // RuntimeClient is the agent-runtime surface fleet depends on (§4.5/§8.1).
 type RuntimeClient interface {
@@ -114,6 +119,41 @@ type EventStream struct {
 // metadata. RuntimeClient.Events remains the minimal streaming surface.
 type EventStreamer interface {
 	StreamEvents(ctx context.Context, sessionID string, afterEventID int64) (EventStream, error)
+}
+
+// SessionBundleVersion is the fleet-side §10.3 bundle contract version. The
+// concrete fields are negotiated with agent-runtime; unknown fields are
+// ignored by both sides.
+const SessionBundleVersion = 1
+
+// WorkspaceBundle carries a workspace reference only. Fleet never unzips an
+// archive or runs commands: the node generates and verifies it.
+type WorkspaceBundle struct {
+	Mode   string `json:"mode"` // shared|archive|none
+	Ref    string `json:"ref,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// SessionBundle is the export/import payload for physical session migration
+// (§10.3). It is an opaque runtime-owned snapshot from fleet's point of view:
+// fleet records the reference and never writes the runtime database.
+type SessionBundle struct {
+	Version    int             `json:"version"`
+	TaskID     string          `json:"task_id,omitempty"`
+	SourceNode string          `json:"source_node,omitempty"`
+	Session    Session         `json:"session"`
+	Messages   []Message       `json:"messages"`
+	Turns      []Turn          `json:"turns,omitempty"`
+	Usage      domain.Usage    `json:"usage"`
+	Workspace  WorkspaceBundle `json:"workspace"`
+}
+
+// SessionTransfer is the optional physical-migration surface. Clients that do
+// not implement it (platoon, older adapters) keep the logical MVP behavior.
+// ImportSession must be atomic on the runtime side and idempotent per key.
+type SessionTransfer interface {
+	ExportSession(ctx context.Context, sessionID string) (SessionBundle, error)
+	ImportSession(ctx context.Context, bundle SessionBundle, idempotencyKey string) (Session, error)
 }
 
 // RuntimeFactory builds a client for one node (endpoint + token from config).

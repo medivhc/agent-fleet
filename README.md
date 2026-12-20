@@ -108,3 +108,14 @@ WAL checkpoint、完整性模式、归档目录）；`coord` 启动执行 `PRAGM
 新增 `agent-fleet backup --config ... --out ...` 通过 `VACUUM INTO` 生成 0600
 一致性在线快照。实现说明见
 [`docs/coordinator/28-storage-retention-backup.md`](docs/coordinator/28-storage-retention-backup.md)。
+
+## W-29 补记
+
+W-29 物理会话迁移已完成：`internal/runtime` 定义版本化 `SessionBundle`/
+`WorkspaceBundle` 与可选 `SessionTransfer`（export/import），`agentruntime`
+客户端实现 `GET /v1/sessions/{id}/export` 与幂等 `POST /v1/sessions/import`，
+`Migrator` 支持 `migration.mode=physical` 及 handoff `mode` 覆盖：导出旧会话、
+尽力冻结、目标原子导入、提交继续 turn 并复用原子迁移事务落库（记录
+`migration_mode=physical` 与旧/新 session）；运行时未实现导出/导入时自动回退
+逻辑迁移，`doctor` 显示 `physical_migration=unsupported`。实现说明见
+[`docs/coordinator/29-physical-migration.md`](docs/coordinator/29-physical-migration.md)。

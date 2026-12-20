@@ -557,3 +557,144 @@ func TestExecuteRejectsUnhealthyTargetAndFailedTurn(t *testing.T) {
 		t.Fatalf("task session changed after failed verify: %+v", task)
 	}
 }
+
+func TestExecutePhysicalHandoff(t *testing.T) {
+	ctx := context.Background()
+	db := openMigDB(t)
+	fakeOld := testutil.NewFakeRuntime(t)
+	fakeNew := testutil.NewFakeRuntime(t)
+	fakeOld.SeedSession("ses_old", runtime.Session{
+		Provider: "openai", Model: "gpt-x", Workspace: "/ws/old",
+		Metadata: map[string]string{"task_id": "tsk_phys", "node_id": "node-a"},
+	}, runtime.Message{Seq: 1, Role: "user", Content: "please fix login"},
+		runtime.Message{Seq: 2, Role: "assistant", Content: "looking at handler"})
+	from := addNode(t, db, "node-a", fakeOld.URL(), domain.NodeHealthy, map[string]string{"os": "linux"}, map[string]string{"workspace": "/ws/a"})
+	to := addNode(t, db, "node-b", fakeNew.URL(), domain.NodeHealthy, map[string]string{"os": "linux", "models": "gpt-x"}, map[string]string{"workspace": "/ws/b"})
+	mig := New(db, testFactory{}, Options{IDs: id.New(), Mode: domain.MigrationPhysical})
+	task := addTask(t, db, "tsk_phys", nil, map[string]string{"os": "linux"}, false)
+	addAttempt(t, db, task.ID, "att_1", 1, "node-a", domain.AttemptRunning, "ses_old", "trn_old")
+	task = mustTask(t, db, task.ID)
+
+	plan, err := mig.Plan(ctx, task, from, to)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if plan.Mode != domain.MigrationPhysical {
+		t.Fatalf("plan mode = %s", plan.Mode)
+	}
+	res, err := mig.Execute(ctx, plan)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Mode != domain.MigrationPhysical || !strings.HasPrefix(res.NewSessionID, "ses_") ||
+		res.NewTurnID == "" || res.WorkspaceMoved || res.NewAttemptNo != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+	if fakeOld.ExportCalls() != 1 || fakeOld.CancelCalls() != 1 {
+		t.Fatalf("export/cancel = %d/%d", fakeOld.ExportCalls(), fakeOld.CancelCalls())
+	}
+	imported := fakeNew.ImportedSessions()
+	if len(imported) != 1 || imported[0] != res.NewSessionID {
+		t.Fatalf("imported = %v, result session = %s", imported, res.NewSessionID)
+	}
+	turns := fakeNew.SubmittedTurns()
+	if len(turns) != 1 || turns[0].SessionID != res.NewSessionID ||
+		turns[0].IdempotencyKey != "tsk_phys:2:migrate" {
+		t.Fatalf("continuation turns = %+v", turns)
+	}
+	if !strings.Contains(turns[0].Input, "fix the login endpoint") || !strings.Contains(turns[0].Input, "物理迁移") {
+		t.Fatalf("continuation prompt = %s", turns[0].Input)
+	}
+
+	after := mustTask(t, db, task.ID)
+	if after.State != domain.TaskRunning || after.RuntimeSessionID != res.NewSessionID ||
+		after.AssignedNode == nil || *after.AssignedNode != "node-b" {
+		t.Fatalf("task after execute = %+v", after)
+	}
+	if after.Metadata["migration_mode"] != "physical" ||
+		after.Metadata["migrated_session_from"] != "ses_old" ||
+		after.Metadata["migrated_session_to"] != res.NewSessionID {
+		t.Fatalf("task metadata = %+v", after.Metadata)
+	}
+	migs, err := db.ListMigrations(ctx, task.ID)
+	if err != nil || len(migs) != 1 {
+		t.Fatalf("migrations = %+v err=%v", migs, err)
+	}
+	if migs[0].Mode != domain.MigrationPhysical || migs[0].State != domain.MigrationCompleted ||
+		!strings.HasPrefix(migs[0].BundleRef, "physical:session:ses_old->"+res.NewSessionID) {
+		t.Fatalf("migration = %+v", migs[0])
+	}
+}
+
+func TestExecutePhysicalFallsBackWhenRuntimeUnsupported(t *testing.T) {
+	ctx := context.Background()
+	db := openMigDB(t)
+	fakeOld := testutil.NewFakeRuntime(t)
+	fakeNew := testutil.NewFakeRuntime(t)
+	fakeOld.SeedSession("ses_old", runtime.Session{Provider: "openai", Model: "gpt-x", Workspace: "/ws/old"},
+		runtime.Message{Seq: 1, Role: "user", Content: "hello"})
+	fakeOld.SetExportUnsupported(true)
+	from := addNode(t, db, "node-a", fakeOld.URL(), domain.NodeHealthy, map[string]string{"os": "linux"}, nil)
+	to := addNode(t, db, "node-b", fakeNew.URL(), domain.NodeHealthy, map[string]string{"os": "linux", "models": "gpt-x"}, map[string]string{"workspace": "/ws/b"})
+	mig := New(db, testFactory{}, Options{IDs: id.New(), Mode: domain.MigrationPhysical})
+	task := addTask(t, db, "tsk_fb", nil, map[string]string{"os": "linux"}, false)
+	addAttempt(t, db, task.ID, "att_1", 1, "node-a", domain.AttemptRunning, "ses_old", "trn_old")
+	task = mustTask(t, db, task.ID)
+
+	plan, err := mig.Plan(ctx, task, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mig.Execute(ctx, plan)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Mode != domain.MigrationLogical {
+		t.Fatalf("fallback mode = %s", res.Mode)
+	}
+	if n := len(fakeNew.CreateSessionRequests()); n != 1 {
+		t.Fatalf("logical fallback created %d sessions", n)
+	}
+	if n := len(fakeNew.ImportedSessions()); n != 0 {
+		t.Fatalf("physical import happened despite fallback: %v", fakeNew.ImportedSessions())
+	}
+	migs, _ := db.ListMigrations(ctx, task.ID)
+	if len(migs) != 1 || migs[0].Mode != domain.MigrationLogical || migs[0].State != domain.MigrationCompleted {
+		t.Fatalf("migration = %+v", migs)
+	}
+}
+
+func TestExecutePhysicalImportFailureRecordsFailed(t *testing.T) {
+	ctx := context.Background()
+	db := openMigDB(t)
+	fakeOld := testutil.NewFakeRuntime(t)
+	fakeNew := testutil.NewFakeRuntime(t)
+	fakeOld.SeedSession("ses_old", runtime.Session{Provider: "openai", Model: "gpt-x", Workspace: "/ws/old"},
+		runtime.Message{Seq: 1, Role: "user", Content: "hello"})
+	fakeNew.SetFailImport(true)
+	from := addNode(t, db, "node-a", fakeOld.URL(), domain.NodeHealthy, map[string]string{"os": "linux"}, nil)
+	to := addNode(t, db, "node-b", fakeNew.URL(), domain.NodeHealthy, map[string]string{"os": "linux", "models": "gpt-x"}, map[string]string{"workspace": "/ws/b"})
+	mig := New(db, testFactory{}, Options{IDs: id.New(), Mode: domain.MigrationPhysical})
+	task := addTask(t, db, "tsk_impfail", nil, map[string]string{"os": "linux"}, false)
+	addAttempt(t, db, task.ID, "att_1", 1, "node-a", domain.AttemptRunning, "ses_old", "trn_old")
+	task = mustTask(t, db, task.ID)
+
+	plan, err := mig.Plan(ctx, task, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mig.Execute(ctx, plan); err == nil {
+		t.Fatal("Execute should fail when import fails")
+	}
+	migs, _ := db.ListMigrations(ctx, task.ID)
+	if len(migs) != 1 || migs[0].State != domain.MigrationFailed || migs[0].Mode != domain.MigrationPhysical {
+		t.Fatalf("migration = %+v", migs)
+	}
+	if !strings.HasPrefix(migs[0].BundleRef, "physical:export:ses_old") {
+		t.Fatalf("bundle ref = %q", migs[0].BundleRef)
+	}
+	after := mustTask(t, db, task.ID)
+	if after.RuntimeSessionID != "ses_old" || after.AssignedNode == nil || *after.AssignedNode != "node-a" {
+		t.Fatalf("task mutated on failure: %+v", after)
+	}
+}
