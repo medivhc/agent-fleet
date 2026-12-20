@@ -104,7 +104,11 @@ func (s *Service) ReportAttempt(ctx context.Context, taskID domain.TaskID, rep R
 		return domain.Task{}, err
 	}
 	if a.TaskID != taskID {
-		return domain.Task{}, fmt.Errorf("results.ReportAttempt: attempt %s belongs to %s", a.ID, a.TaskID)
+		// An attempt id paired with the wrong task id is an unknown attempt
+		// for this task: map it to ErrNotFound so the API returns 404
+		// attempt_not_found instead of a retryable 500, and never leak which
+		// task actually owns the attempt.
+		return domain.Task{}, fmt.Errorf("results.ReportAttempt: attempt %s for task %s: %w", a.ID, taskID, domain.ErrNotFound)
 	}
 
 	now := s.deps.Clock.Now().UTC()

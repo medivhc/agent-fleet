@@ -1,0 +1,6 @@
+# 验收文档索引
+
+| 工作项 | 文档 | 主题 |
+| --- | --- | --- |
+| W-33 | [`w33-par-contract.md`](w33-par-contract.md) | 并行契约与一致性测试验收 |
+| W-34 | [`w34-par-acceptance.md`](w34-par-acceptance.md) | 并行任务输入/派发/取消/结果回传/分页全链路产品验收 |
