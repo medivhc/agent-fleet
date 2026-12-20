@@ -136,6 +136,36 @@ GROUP BY node_id, state`,
 	return out, nil
 }
 
+// ListNodeActiveTaskIDs returns the distinct tasks with an active
+// (dispatching/running) attempt on a node. It backs the drain
+// `cancel_running` option (§12.6), which cancels those tasks through the
+// scheduler so runtime sessions are cancelled and events/audit stay consistent.
+func (d *DB) ListNodeActiveTaskIDs(ctx context.Context, id domain.NodeID) ([]domain.TaskID, error) {
+	rows, err := d.read.QueryContext(ctx, `
+SELECT DISTINCT task_id FROM task_attempts
+WHERE node_id = ? AND state IN (?, ?)
+ORDER BY task_id`,
+		string(id), string(domain.AttemptDispatching), string(domain.AttemptRunning),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store.ListNodeActiveTaskIDs %s: %w", id, err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.TaskID, 0, 4)
+	for rows.Next() {
+		var taskID string
+		if err := rows.Scan(&taskID); err != nil {
+			return nil, fmt.Errorf("store.ListNodeActiveTaskIDs %s: scan: %w", id, err)
+		}
+		out = append(out, domain.TaskID(taskID))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ListNodeActiveTaskIDs %s: %w", id, err)
+	}
+	return out, nil
+}
+
 // UpdateNodeHealth persists the result of one probe. LastHeartbeat only
 // advances when the caller supplies a newer value, which the registry does on
 // success and leaves unchanged on failure.

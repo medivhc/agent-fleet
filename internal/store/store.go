@@ -15,6 +15,7 @@ import (
 // return the existing task with created=false on a hit.
 type Store interface {
 	Migrate(ctx context.Context) error
+	SchemaVersion(ctx context.Context) (int, error)
 	Close() error
 
 	// nodes
@@ -22,6 +23,7 @@ type Store interface {
 	GetNode(ctx context.Context, id domain.NodeID) (domain.Node, error)
 	ListNodes(ctx context.Context) ([]domain.Node, error)
 	ListNodeAttemptCounts(ctx context.Context) (map[domain.NodeID]domain.NodeAttemptCounts, error)
+	ListNodeActiveTaskIDs(ctx context.Context, id domain.NodeID) ([]domain.TaskID, error)
 	UpdateNodeHealth(ctx context.Context, id domain.NodeID, h domain.NodeHealth) error
 
 	// tasks / attempts

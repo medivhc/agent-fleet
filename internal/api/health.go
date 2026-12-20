@@ -61,6 +61,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Version != "" {
 		body["version"] = s.deps.Version
 	}
+	if s.deps.CoordinatorID != "" {
+		body["coordinator_id"] = s.deps.CoordinatorID
+	}
+	if s.deps.Store != nil {
+		if v, err := s.deps.Store.SchemaVersion(r.Context()); err == nil {
+			body["schema_version"] = v
+		}
+	}
 	if s.deps.Store != nil && s.deps.Registry != nil {
 		nodes, err := s.deps.Registry.Snapshot(r.Context())
 		if err == nil {
@@ -72,9 +80,23 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.deps.Store != nil {
+		queue := map[string]int{}
 		if tasks, _, err := s.deps.Store.ListTasks(r.Context(), domain.TaskFilter{State: domain.TaskQueued, Limit: 200}); err == nil {
-			body["queue"] = map[string]int{"queued": len(tasks)}
+			queue["queued"] = len(tasks)
 		}
+		// running counts tasks actually occupying execution capacity
+		// (scheduled/dispatching/running), matching CountActiveTasksByIssuer
+		// and the fleet_tasks_inflight definition rather than attempt rows.
+		running := 0
+		for _, st := range []domain.TaskState{domain.TaskScheduled, domain.TaskDispatching, domain.TaskRunning} {
+			tasks, _, err := s.deps.Store.ListTasks(r.Context(), domain.TaskFilter{State: st, Limit: 200})
+			if err != nil {
+				continue
+			}
+			running += len(tasks)
+		}
+		queue["running"] = running
+		body["queue"] = queue
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)

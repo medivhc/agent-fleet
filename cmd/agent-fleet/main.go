@@ -319,19 +319,22 @@ func runCoord(args []string) error {
 	}
 
 	apiServer := api.New(api.Deps{
-		Store:     db,
-		Scheduler: sched,
-		Registry:  reg,
-		Results:   resSvc,
-		Migrator:  migrator,
-		Audit:     auditRec,
-		Clock:     clock.System{},
-		IDs:       id.New(),
-		Version:   version,
-		AuthToken: apiToken,
-		MaxQueue:  cfg.MaxQueue,
-		Logger:    log,
-		Metrics:   metrics,
+		Store:         db,
+		Scheduler:     sched,
+		Registry:      reg,
+		Results:       resSvc,
+		Migrator:      migrator,
+		Audit:         auditRec,
+		Clock:         clock.System{},
+		IDs:           id.New(),
+		Version:       version,
+		Commit:        commit,
+		BuildDate:     buildDate,
+		CoordinatorID: cfg.CoordinatorID,
+		AuthToken:     apiToken,
+		MaxQueue:      cfg.MaxQueue,
+		Logger:        log,
+		Metrics:       metrics,
 	})
 	apiServer.SetHealthState(api.HealthStarting)
 	handler := apiServer.Handler()

@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +61,56 @@ func TestMigrateCreatesSchemaAndIsIdempotent(t *testing.T) {
 		if err != nil {
 			t.Errorf("trigger %s missing: %v", trigger, err)
 		}
+	}
+}
+
+func TestSchemaVersionTracksHighestMigration(t *testing.T) {
+	ctx := context.Background()
+	db := openTemp(t)
+
+	// Before Migrate the schema_migrations table does not exist yet; the
+	// contract is "0 on an empty database", but the table is created by
+	// Migrate, so only assert the post-migration value here.
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	got, err := db.SchemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("SchemaVersion: %v", err)
+	}
+
+	// The expectation comes from the embedded migrations themselves so the
+	// test keeps holding when a later work item adds a new .sql file.
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	want := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		v, err := migrationVersion(e.Name())
+		if err != nil {
+			t.Fatalf("migrationVersion(%s): %v", e.Name(), err)
+		}
+		if v > want {
+			want = v
+		}
+	}
+	if want == 0 {
+		t.Fatal("no embedded migrations found")
+	}
+	if got != want {
+		t.Fatalf("SchemaVersion = %d, want %d (highest embedded migration)", got, want)
+	}
+
+	var max int
+	if err := db.read.QueryRowContext(ctx,
+		`SELECT MAX(version) FROM schema_migrations`).Scan(&max); err != nil {
+		t.Fatal(err)
+	}
+	if got != max {
+		t.Fatalf("SchemaVersion = %d, MAX(schema_migrations.version) = %d", got, max)
 	}
 }

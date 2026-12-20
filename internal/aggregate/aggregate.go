@@ -173,6 +173,13 @@ func EvaluateChildren(policy string, children []domain.Task, quorum int) (domain
 	}
 }
 
+// SummarizeChildren exposes the §9.5 child summary projection (sorted by
+// (created_at, task_id), summaries truncated) so read-only API views can reuse
+// exactly the same shape as the aggregated task result.
+func SummarizeChildren(children []domain.Task) []domain.ChildResult {
+	return summarizeChildren(children)
+}
+
 func summarizeChildren(children []domain.Task) []domain.ChildResult {
 	if len(children) == 0 {
 		return nil

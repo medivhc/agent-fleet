@@ -230,3 +230,67 @@ func TestUpdateNodeHealth(t *testing.T) {
 		t.Fatalf("missing get err = %v, want ErrNotFound", err)
 	}
 }
+
+func TestListNodeActiveTaskIDs(t *testing.T) {
+	ctx := context.Background()
+	db := openTemp(t)
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.UnixMilli(1_700_000_000_000).UTC()
+	for _, id := range []domain.NodeID{"node-a", "node-b"} {
+		if err := db.UpsertNode(ctx, domain.Node{
+			ID: id, Status: domain.NodeHealthy, MaxConcurrent: 4, Weight: 1,
+			LastHeartbeat: now, RegisteredAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range []domain.TaskID{"tsk_1", "tsk_2", "tsk_3"} {
+		if _, _, err := db.CreateTask(ctx, sampleTask(id, now.Add(time.Duration(i)*time.Second)), domain.IdempotencyRecord{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts := []domain.Attempt{
+		// Two active attempts on node-a for two distinct tasks.
+		{ID: "att_1", TaskID: "tsk_1", Number: 1, NodeID: "node-a", State: domain.AttemptDispatching, IdempotencyKey: "tsk_1:1"},
+		{ID: "att_2", TaskID: "tsk_2", Number: 1, NodeID: "node-a", State: domain.AttemptRunning, IdempotencyKey: "tsk_2:1"},
+		// A second active attempt for tsk_2 on the same node must not duplicate.
+		{ID: "att_3", TaskID: "tsk_2", Number: 2, NodeID: "node-a", State: domain.AttemptRunning, IdempotencyKey: "tsk_2:2"},
+		// Terminal attempt is not returned.
+		{ID: "att_4", TaskID: "tsk_3", Number: 1, NodeID: "node-a", State: domain.AttemptSucceeded, IdempotencyKey: "tsk_3:1"},
+		// Active attempt on a different node is not returned.
+		{ID: "att_5", TaskID: "tsk_3", Number: 2, NodeID: "node-b", State: domain.AttemptRunning, IdempotencyKey: "tsk_3:2"},
+	}
+	for _, a := range attempts {
+		a.CreatedAt = now
+		a.UpdatedAt = now
+		if err := db.CreateAttempt(ctx, a); err != nil {
+			t.Fatalf("CreateAttempt %s: %v", a.ID, err)
+		}
+	}
+
+	got, err := db.ListNodeActiveTaskIDs(ctx, "node-a")
+	if err != nil {
+		t.Fatalf("ListNodeActiveTaskIDs: %v", err)
+	}
+	if len(got) != 2 || got[0] != "tsk_1" || got[1] != "tsk_2" {
+		t.Fatalf("node-a active tasks = %v, want [tsk_1 tsk_2]", got)
+	}
+
+	other, err := db.ListNodeActiveTaskIDs(ctx, "node-b")
+	if err != nil {
+		t.Fatalf("ListNodeActiveTaskIDs node-b: %v", err)
+	}
+	if len(other) != 1 || other[0] != "tsk_3" {
+		t.Fatalf("node-b active tasks = %v, want [tsk_3]", other)
+	}
+
+	missing, err := db.ListNodeActiveTaskIDs(ctx, "node-missing")
+	if err != nil {
+		t.Fatalf("ListNodeActiveTaskIDs missing node: %v", err)
+	}
+	if len(missing) != 0 {
+		t.Fatalf("missing node active tasks = %v, want empty", missing)
+	}
+}

@@ -80,6 +80,20 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	return nil
 }
 
+// SchemaVersion returns the highest applied migration version, i.e. the
+// logical SQLite schema version surfaced by GET /v1/version (§12.2). A database
+// with no applied migrations reports 0 rather than an error so the endpoint
+// stays readable during a first boot.
+func (d *DB) SchemaVersion(ctx context.Context) (int, error) {
+	var version int
+	err := d.read.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version)
+	if err != nil {
+		return 0, fmt.Errorf("store: read schema version: %w", err)
+	}
+	return version, nil
+}
+
 func migrationVersion(name string) (int, error) {
 	base := strings.TrimSuffix(name, ".sql")
 	prefix := base

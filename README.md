@@ -130,3 +130,19 @@ W-28 归档读取、没有任何写入路径，声明引用只留在 `result_jso
 落 attempt 终态与允许列表过滤后的引用（`ftp://` 等不落库、重复上报不新增行、
 `verified` 恒 false），新增只读端点 `GET /v1/tasks/{id}/artifacts`。实现说明见
 [`docs/coordinator/30-artifacts.md`](docs/coordinator/30-artifacts.md)。
+
+## W-31 补记
+
+W-31 控制面读接口与 drain 语义补齐已完成：§12 里几处“文档写了、实现没跟上”的
+地方现在都对齐了。`GET /v1/tasks/{id}` 新增 `children`/`children_truncated`，
+与父任务 `result.children` 共用 `aggregate.SummarizeChildren`（`(created_at,
+task_id)` 排序、summary 截断 1 KiB、直接子任务上限 200 条，完整列表仍走
+`GET /v1/tasks?parent_id=`）；`GET /v1/version` 输出 `commit`/`build_date`/
+`schema_version`（新增 `store.SchemaVersion` 读 `schema_migrations` 最大版本，
+不写死常量）；`/v1/healthz` 输出 `coordinator_id`/`schema_version` 与
+`queue:{queued,running}`（`running` 按 `scheduled+dispatching+running` 任务数，
+与 `fleet_tasks_inflight` 同口径）；`POST /v1/nodes/{id}/drain` 支持可选
+`{"cancel_running":true}`，经 `store.ListNodeActiveTaskIDs` 找该节点活跃任务并逐个
+调用 `scheduler.Cancel`（取消 runtime session、写事件、审计、指标），请求体严格
+解码、取消失败返回 `500 cancel_running_failed`。实现说明见
+[`docs/coordinator/32-control-plane-read-surface.md`](docs/coordinator/32-control-plane-read-surface.md)。

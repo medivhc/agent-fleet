@@ -32,11 +32,16 @@ type Deps struct {
 	Audit     audit.Recorder
 	Clock     domain.Clock
 	IDs       domain.IDGenerator
-	Version   string
-	AuthToken string
-	MaxQueue  int
-	Logger    *slog.Logger
-	Metrics   obs.Metrics
+	// CoordinatorID is the configured coordinator identity surfaced by
+	// /v1/healthz (§12.7); empty omits the field.
+	CoordinatorID string
+	Version       string
+	Commit        string
+	BuildDate     string
+	AuthToken     string
+	MaxQueue      int
+	Logger        *slog.Logger
+	Metrics       obs.Metrics
 }
 
 // Server owns the HTTP routes.
@@ -87,12 +92,34 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/v1/", s.handleNotImplemented)
 }
 
-func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
-	v := s.deps.Version
-	if v == "" {
-		v = "dev"
+// versionResponse is the GET /v1/version body from §12.2: version, commit,
+// build date and the SQLite schema version operators use to spot a stale
+// database during upgrades.
+type versionResponse struct {
+	Version       string `json:"version"`
+	Commit        string `json:"commit,omitempty"`
+	BuildDate     string `json:"build_date,omitempty"`
+	SchemaVersion int    `json:"schema_version"`
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	body := versionResponse{
+		Version:   s.deps.Version,
+		Commit:    s.deps.Commit,
+		BuildDate: s.deps.BuildDate,
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"version": v})
+	if body.Version == "" {
+		body.Version = "dev"
+	}
+	if s.deps.Store != nil {
+		v, err := s.deps.Store.SchemaVersion(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
+			return
+		}
+		body.SchemaVersion = v
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +137,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDrainNode(w http.ResponseWriter, r *http.Request) {
-	s.markNode(w, r, domain.NodeDraining)
+	s.drainNode(w, r)
 }
 
 func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {

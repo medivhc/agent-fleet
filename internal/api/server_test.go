@@ -25,16 +25,38 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestVersion(t *testing.T) {
-	srv := New(Deps{Version: "1.2.3"})
+	srv := New(Deps{Version: "1.2.3", Commit: "abc123", BuildDate: "2026-12-20T00:00:00Z"})
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/version", nil))
 
-	var body map[string]string
+	var body versionResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["version"] != "1.2.3" {
-		t.Fatalf("body = %v", body)
+	if body.Version != "1.2.3" || body.Commit != "abc123" || body.BuildDate != "2026-12-20T00:00:00Z" {
+		t.Fatalf("body = %+v", body)
+	}
+	if body.SchemaVersion != 0 {
+		t.Fatalf("schema_version without a store = %d, want 0", body.SchemaVersion)
+	}
+}
+
+func TestVersionReportsSchemaVersion(t *testing.T) {
+	srv, _ := newTaskServer(t)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/version", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var body versionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.SchemaVersion <= 0 {
+		t.Fatalf("schema_version = %d, want the highest applied migration", body.SchemaVersion)
+	}
+	if body.Version != "test" {
+		t.Fatalf("version = %q", body.Version)
 	}
 }
 

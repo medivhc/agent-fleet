@@ -1902,7 +1902,7 @@ COMMIT;
 | GET | `/v1/version` | 版本/commit/build_date/schema_version |
 | POST | `/v1/tasks` | 提交任务；`Idempotency-Key` |
 | GET | `/v1/tasks` | 列表；`state`、`parent_id`、`issuer`、`limit`、`after` |
-| GET | `/v1/tasks/{id}` | 详情 + attempts + result |
+| GET | `/v1/tasks/{id}` | 详情 + attempts + result + children 摘要（W-31 补全） |
 | GET | `/v1/tasks/{id}/events` | SSE；`Last-Event-ID` = task event seq |
 | POST | `/v1/tasks/{id}/cancel` | 递归取消；202 |
 | POST | `/v1/tasks/{id}/retry` | 人工重试 failed/awaiting_human |
@@ -1911,7 +1911,7 @@ COMMIT;
 | GET | `/v1/tasks/{id}/artifacts` | 任务声明的输出引用（W-30，只记录不抓取） |
 | GET | `/v1/tasks/{id}/attempts` | attempt 历史 |
 | GET | `/v1/nodes` | 节点列表/健康/负载 |
-| POST | `/v1/nodes/{id}/drain` | 停止接新任务 |
+| POST | `/v1/nodes/{id}/drain` | 停止接新任务；可选 `cancel_running`（W-31） |
 | POST | `/v1/nodes/{id}/resume` | 恢复接任务 |
 | GET | `/v1/metrics` | Prometheus 文本（可选） |
 | GET | `/v1/audit/verify` | 校验控制面审计链（返回断点） |
@@ -1962,6 +1962,12 @@ COMMIT;
 完整消息通过 `GET /v1/tasks/{id}/attempts/{attempt}/messages`（可选，W-12 再加）或直接
 查节点 API（受权限约束）。MVP 先不暴露 transcript，只给 summary。
 
+> **W-31 补记（children 摘要落地）**：`children` 与父任务 `result.children` 共用
+> `aggregate.SummarizeChildren`（按 `(created_at, task_id)` 排序、summary 截断 1 KiB、
+> 带子任务 error），直接子任务最多返回 200 条并置 `children_truncated=true`；完整列表
+> 仍走 `GET /v1/tasks?parent_id=<id>` 翻页。叶子任务不输出 `children` 键。见
+> [`docs/coordinator/32-control-plane-read-surface.md`](coordinator/32-control-plane-read-surface.md)。
+
 ### 12.5 SSE
 
 `GET /v1/tasks/{id}/events`：
@@ -1995,6 +2001,14 @@ data: {"turn_id":"turn_..."}
 - `POST /v1/nodes/{id}/resume`：`202`；`quarantined/offline` → `pending`，下次探测决定。
 - 配置变更（新增节点）MVP 需要重启协调者；V2 支持 `POST /v1/nodes/reload`。
 
+> **W-31 补记（drain cancel_running 落地）**：不带 body 时行为不变（只标 `draining`，
+> 运行中 attempt 自然跑完）；带 `{"cancel_running":true}` 时先标 `draining`，再对该节点上
+> `dispatching/running` attempt 对应的去重任务逐个调用 `scheduler.Cancel`（取消 runtime
+> session、写 `task.cancelled` 事件、审计与指标），响应 `202` 附
+> `cancelled_tasks`/`task_ids`。请求体严格解码，未知字段 `400 invalid_request`；
+> 取消阶段失败返回 `500 cancel_running_failed`（节点已 draining，可重试）。
+> 见 [`docs/coordinator/32-control-plane-read-surface.md`](coordinator/32-control-plane-read-surface.md)。
+
 ### 12.7 健康与指标
 
 `GET /v1/healthz`：
@@ -2012,6 +2026,14 @@ data: {"turn_id":"turn_..."}
 
 - 启动未完成/对账中：`503 {"status":"starting"}`；优雅退出：`503 {"status":"draining"}`。
 - 不把节点 token、DB 路径、任务内容放进 healthz。
+
+> **W-31 补记（healthz/version 字段落地）**：`/v1/healthz` 现输出 `coordinator_id`
+> （未配置时省略）、`schema_version`（`schema_migrations` 最大版本，无 store 时省略）与
+> `queue:{queued,running}`；`running` 按 `scheduled+dispatching+running` 任务数统计，
+> 与 `CountActiveTasksByIssuer`/`fleet_tasks_inflight` 口径一致。`/v1/version` 改为
+> `{version, commit?, build_date?, schema_version}`，`commit`/`build_date` 来自
+> `-ldflags -X main.commit/main.buildDate`。见
+> [`docs/coordinator/32-control-plane-read-surface.md`](coordinator/32-control-plane-read-surface.md)。
 
 指标（Prometheus 文本，MVP 可选）：
 

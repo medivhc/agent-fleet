@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medivhc/agent-fleet/internal/aggregate"
 	"github.com/medivhc/agent-fleet/internal/domain"
 )
 
@@ -105,8 +107,10 @@ type listTasksResponse struct {
 }
 
 type taskDetailResponse struct {
-	Task     taskView      `json:"task"`
-	Attempts []attemptView `json:"attempts"`
+	Task              taskView             `json:"task"`
+	Attempts          []attemptView        `json:"attempts"`
+	Children          []domain.ChildResult `json:"children,omitempty"`
+	ChildrenTruncated bool                 `json:"children_truncated,omitempty"`
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
@@ -409,10 +413,49 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
 		return
 	}
+	children, truncated, err := s.childSummaries(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
+		return
+	}
 	writeJSON(w, http.StatusOK, taskDetailResponse{
-		Task:     newTaskView(t),
-		Attempts: newAttemptViews(attempts),
+		Task:              newTaskView(t),
+		Attempts:          newAttemptViews(attempts),
+		Children:          children,
+		ChildrenTruncated: truncated,
 	})
+}
+
+// maxDetailChildren bounds the direct-children summary carried by
+// GET /v1/tasks/{id} (§12.4). The full child list stays available through
+// GET /v1/tasks?parent_id=..., so the detail response never grows with the
+// size of a fan-out tree.
+const maxDetailChildren = 200
+
+// childSummaries loads the direct children of a task and projects them through
+// the §9.5 summary shape. truncated reports that more children exist than the
+// detail response carries.
+func (s *Server) childSummaries(ctx context.Context, parent domain.TaskID) ([]domain.ChildResult, bool, error) {
+	children := make([]domain.Task, 0, 8)
+	after := ""
+	for {
+		page, next, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{
+			ParentID: &parent, Limit: 200, After: after,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		for _, c := range page {
+			if len(children) >= maxDetailChildren {
+				return aggregate.SummarizeChildren(children), true, nil
+			}
+			children = append(children, c)
+		}
+		if next == "" {
+			return aggregate.SummarizeChildren(children), false, nil
+		}
+		after = next
+	}
 }
 
 func (s *Server) handleListAttempts(w http.ResponseWriter, r *http.Request) {
