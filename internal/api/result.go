@@ -36,7 +36,10 @@ func (s *Server) handleAttemptResult(w http.ResponseWriter, r *http.Request) {
 	taskID := domain.TaskID(r.PathValue("id"))
 	attemptID := domain.AttemptID(r.PathValue("attempt_id"))
 
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTaskBody+1))
+	// Read at most one byte beyond the cap, like POST /v1/tasks, so every
+	// oversized body maps to 413 payload_too_large regardless of how far it
+	// exceeds the limit (http.MaxBytesReader errors early on larger bodies).
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxTaskBody+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error(), false)
 		return

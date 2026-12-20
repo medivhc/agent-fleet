@@ -36,6 +36,11 @@ func (s *Server) drainNode(w http.ResponseWriter, r *http.Request) {
 
 	req, err := decodeDrainRequest(w, r)
 	if err != nil {
+		if errors.Is(err, errRequestBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+				"request body exceeds 1 MiB", false)
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
 		return
 	}
@@ -102,17 +107,23 @@ func (s *Server) cancelNodeRunning(r *http.Request, id domain.NodeID) (int, []st
 	return cancelled, ids, nil
 }
 
+var errRequestBodyTooLarge = errors.New("request body exceeds 1 MiB")
+
 // decodeDrainRequest accepts an empty body or a single JSON object. Unknown
 // fields are rejected so a typo in cancel_running cannot silently leave tasks
-// running.
+// running. Bodies over the shared 1 MiB cap return errRequestBodyTooLarge so
+// the handler can answer 413 payload_too_large like the other write endpoints.
 func decodeDrainRequest(w http.ResponseWriter, r *http.Request) (drainRequest, error) {
 	var req drainRequest
 	if r.Body == nil {
 		return req, nil
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTaskBody))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxTaskBody+1))
 	if err != nil {
 		return req, errors.New("read body: " + err.Error())
+	}
+	if len(raw) > maxTaskBody {
+		return req, errRequestBodyTooLarge
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return req, nil

@@ -35,7 +35,9 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTaskBody+1))
+	// Match the shared 1 MiB body contract: read one byte past the cap and
+	// always answer 413 payload_too_large when it is exceeded.
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxTaskBody+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error(), false)
 		return
