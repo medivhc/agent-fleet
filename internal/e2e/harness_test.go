@@ -302,16 +302,17 @@ func (e *env) createTaskOK(body string, headers map[string]string) string {
 
 type taskDetail struct {
 	Task struct {
-		ID               string             `json:"id"`
-		State            domain.TaskState   `json:"state"`
-		Attempts         int                `json:"attempts"`
-		AssignedNode     *string            `json:"assigned_node"`
-		RuntimeSessionID string             `json:"runtime_session_id"`
-		RuntimeTurnID    string             `json:"runtime_turn_id"`
-		Result           *domain.TaskResult `json:"result"`
-		LastError        *domain.TaskError  `json:"last_error"`
-		Metadata         map[string]string  `json:"metadata"`
-		Version          int64              `json:"version"`
+		ID               string               `json:"id"`
+		State            domain.TaskState     `json:"state"`
+		Attempts         int                  `json:"attempts"`
+		AssignedNode     *string              `json:"assigned_node"`
+		RuntimeSessionID string               `json:"runtime_session_id"`
+		RuntimeTurnID    string               `json:"runtime_turn_id"`
+		Result           *domain.TaskResult   `json:"result"`
+		Inputs           []domain.ArtifactRef `json:"inputs"`
+		LastError        *domain.TaskError    `json:"last_error"`
+		Metadata         map[string]string    `json:"metadata"`
+		Version          int64                `json:"version"`
 	} `json:"task"`
 	Attempts []attemptDetail `json:"attempts"`
 }

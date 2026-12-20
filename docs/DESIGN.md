@@ -1997,6 +1997,14 @@ COMMIT;
 - 队列满：`503 queue_full`，`retryable=true`。
 - `issuer` 由认证上下文决定；body 里的 `metadata.issuer` 不生效。
 
+> **W-33 补记（任务输入 `inputs` 落地）**：`POST /v1/tasks` 现接受可选
+> `inputs: []ArtifactRef`（§4.4/§8.3），通过 `domain.NormalizeInputArtifacts`
+> 严格校验（允许 `http(s)://`/`file://`、拒绝空白/控制字符/非法 UTF-8/重复 URI、
+> 限制 URI/kind/metadata 长度与 64 条上限、空 kind 归一 `file`），非法返回
+> `400 invalid_request`，合法引用持久化到 `tasks.inputs_json` 并通过
+> `taskView.Inputs` 返回；dispatcher 的 turn input 在首次派发与重试中携带这些
+> URI。见 [`docs/coordinator/34-task-inputs.md`](coordinator/34-task-inputs.md)。
+
 ### 12.4 `GET /v1/tasks/{id}`
 
 返回 task + 最近 attempt + result + children 摘要；不返回完整 transcript（避免大响应）。

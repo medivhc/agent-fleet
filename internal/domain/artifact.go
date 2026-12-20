@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf8"
 )
@@ -112,6 +113,63 @@ func SanitizeArtifacts(in []ArtifactRef) []ArtifactRef {
 		return nil
 	}
 	return out
+}
+
+// NormalizeInputArtifacts validates caller-supplied task inputs (§4.4/§8.3).
+// Result artifacts are best-effort filtered by SanitizeArtifacts because they
+// come from an untrusted model reply; task inputs are part of the caller's
+// request, so an invalid reference is rejected with an error instead of being
+// silently dropped. Accepted references are normalized (empty kind becomes
+// "file"), deduplicated by URI rejection and shallow-copied so the stored task
+// cannot alias the request decoder's maps.
+func NormalizeInputArtifacts(in []ArtifactRef) ([]ArtifactRef, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > MaxArtifactsPerAttempt {
+		return nil, fmt.Errorf("inputs: at most %d references are allowed, got %d", MaxArtifactsPerAttempt, len(in))
+	}
+	out := make([]ArtifactRef, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for i, a := range in {
+		if !ArtifactURIAllowed(a.URI) {
+			return nil, fmt.Errorf("inputs[%d].uri: must use http://, https:// or file://", i)
+		}
+		if a.URI != strings.TrimSpace(a.URI) || !utf8.ValidString(a.URI) ||
+			strings.ContainsFunc(a.URI, isArtifactURIForbiddenRune) {
+			return nil, fmt.Errorf("inputs[%d].uri: must not contain whitespace or control characters", i)
+		}
+		if len(a.URI) > MaxArtifactURILength {
+			return nil, fmt.Errorf("inputs[%d].uri: exceeds %d bytes", i, MaxArtifactURILength)
+		}
+		if a.Kind == "" {
+			a.Kind = "file"
+		}
+		if len(a.Kind) > MaxArtifactKindLength || !utf8.ValidString(a.Kind) {
+			return nil, fmt.Errorf("inputs[%d].kind: exceeds %d bytes or is invalid UTF-8", i, MaxArtifactKindLength)
+		}
+		if len(a.Metadata) > MaxArtifactMetadataEntries {
+			return nil, fmt.Errorf("inputs[%d].metadata: at most %d entries are allowed", i, MaxArtifactMetadataEntries)
+		}
+		metadata := make(map[string]string, len(a.Metadata))
+		for k, v := range a.Metadata {
+			if len(k) > MaxArtifactMetadataValueLength || len(v) > MaxArtifactMetadataValueLength {
+				return nil, fmt.Errorf("inputs[%d].metadata: key and value must be <= %d bytes", i, MaxArtifactMetadataValueLength)
+			}
+			metadata[k] = v
+		}
+		if len(metadata) > 0 {
+			a.Metadata = metadata
+		} else {
+			a.Metadata = nil
+		}
+		if seen[a.URI] {
+			return nil, fmt.Errorf("inputs[%d].uri: duplicate reference %q", i, a.URI)
+		}
+		seen[a.URI] = true
+		out = append(out, a)
+	}
+	return out, nil
 }
 
 // isArtifactURIForbiddenRune rejects control characters and whitespace inside

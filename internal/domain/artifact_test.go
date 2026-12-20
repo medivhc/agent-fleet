@@ -131,3 +131,67 @@ func TestSanitizeArtifactsMetadataLimits(t *testing.T) {
 		t.Fatalf("oversized metadata value kept: %+v", got)
 	}
 }
+
+func TestNormalizeInputArtifactsAcceptsAndNormalizes(t *testing.T) {
+	in := []ArtifactRef{
+		{URI: "file:///tmp/input.json", Metadata: map[string]string{"role": "spec"}},
+		{Kind: "url", URI: "HTTPS://example.com/spec", SHA256: "abc", Size: 4},
+	}
+	out, err := NormalizeInputArtifacts(in)
+	if err != nil {
+		t.Fatalf("NormalizeInputArtifacts: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("normalized = %+v", out)
+	}
+	if out[0].Kind != "file" || out[0].Metadata["role"] != "spec" {
+		t.Fatalf("first normalized = %+v", out[0])
+	}
+	if out[1].Kind != "url" || out[1].URI != "HTTPS://example.com/spec" || out[1].SHA256 != "abc" || out[1].Size != 4 {
+		t.Fatalf("second normalized = %+v", out[1])
+	}
+	out[0].Metadata["role"] = "changed"
+	if in[0].Metadata["role"] != "spec" {
+		t.Fatalf("normalized metadata aliases input: %+v", in[0].Metadata)
+	}
+	if got, err := NormalizeInputArtifacts(nil); err != nil || got != nil {
+		t.Fatalf("nil input = (%+v, %v), want (nil, nil)", got, err)
+	}
+}
+
+func TestNormalizeInputArtifactsRejectsInvalid(t *testing.T) {
+	tooMany := make([]ArtifactRef, MaxArtifactsPerAttempt+1)
+	for i := range tooMany {
+		tooMany[i] = ArtifactRef{URI: "file:///tmp/" + string(rune('a'+i%26)) + string(rune('0'+i/26))}
+	}
+	cases := []struct {
+		name string
+		in   []ArtifactRef
+	}{
+		{"too many", tooMany},
+		{"empty uri", []ArtifactRef{{Kind: "file"}}},
+		{"bad scheme", []ArtifactRef{{URI: "ftp://example.com/x"}}},
+		{"javascript scheme", []ArtifactRef{{URI: "javascript:alert(1)"}}},
+		{"leading space", []ArtifactRef{{URI: " file:///tmp/a"}}},
+		{"inner space", []ArtifactRef{{URI: "file:///tmp/a b"}}},
+		{"control char", []ArtifactRef{{URI: "file:///tmp/a\nb"}}},
+		{"invalid utf8", []ArtifactRef{{URI: "file:///tmp/\xff"}}},
+		{"long uri", []ArtifactRef{{URI: "file:///" + strings.Repeat("a", MaxArtifactURILength)}}},
+		{"long kind", []ArtifactRef{{Kind: strings.Repeat("k", MaxArtifactKindLength+1), URI: "file:///tmp/a"}}},
+		{"duplicate uri", []ArtifactRef{{URI: "file:///tmp/dup"}, {URI: "file:///tmp/dup"}}},
+		{"too many metadata", []ArtifactRef{{URI: "file:///tmp/m", Metadata: map[string]string{
+			"a": "1", "b": "2", "c": "3", "d": "4", "e": "5", "f": "6", "g": "7", "h": "8",
+			"i": "9", "j": "10", "k": "11", "l": "12", "m": "13", "n": "14", "o": "15", "p": "16", "q": "17",
+		}}}},
+		{"long metadata value", []ArtifactRef{{URI: "file:///tmp/m", Metadata: map[string]string{
+			"k": strings.Repeat("v", MaxArtifactMetadataValueLength+1),
+		}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := NormalizeInputArtifacts(tc.in); err == nil {
+				t.Fatalf("accepted invalid inputs: %+v", out)
+			}
+		})
+	}
+}

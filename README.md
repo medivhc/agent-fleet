@@ -174,3 +174,15 @@ W-32 异步有界取消与 `cancel_error` 事件已完成：补齐 DESIGN §5.4 
 shutdown grace 内等待后台取消 goroutine。fake runtime 新增 `SetFailCancel` 故障
 注入，新增 scheduler 单元测试与 HTTP/SSE e2e。实现说明见
 [`docs/coordinator/33-async-cancel-error.md`](docs/coordinator/33-async-cancel-error.md)。
+
+## W-33 补记
+
+W-33 任务输入引用 `inputs` 接线已完成：`domain.Task.Inputs`、`tasks.inputs_json`、
+`taskView.Inputs` 与 dispatcher 的输入段早已存在，但 `POST /v1/tasks` 严格解码且
+没有 `inputs` 字段，调用方无法提交输入引用。现在创建请求接受可选
+`inputs: []ArtifactRef`，经 `domain.NormalizeInputArtifacts` 严格校验（只允许
+`http(s)://`/`file://`、拒绝空白/控制字符与非法 UTF-8、限制 URI/kind/metadata
+长度与 64 条上限、拒绝重复 URI、空 kind 归一 `file`），非法返回
+`400 invalid_request`；合法引用持久化并在任务详情/列表返回，dispatcher 在首次
+派发和重试 turn input 中携带这些 URI。存储 schema 无需变更。实现说明见
+[`docs/coordinator/34-task-inputs.md`](docs/coordinator/34-task-inputs.md)。

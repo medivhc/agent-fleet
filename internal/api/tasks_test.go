@@ -355,3 +355,50 @@ func TestReportAttemptResult(t *testing.T) {
 		t.Fatalf("missing attempt status = %d body = %s", missing.Code, missing.Body.String())
 	}
 }
+
+func TestCreateTaskInputsPersistedAndValidated(t *testing.T) {
+	srv, _ := newTaskServer(t)
+	body := `{
+		"goal": "use the attached references",
+		"inputs": [
+			{"uri": "file:///tmp/spec.md", "metadata": {"role": "spec"}},
+			{"kind": "url", "uri": "https://example.com/context", "sha256": "cafe", "size": 42}
+		]
+	}`
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", body, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	view := decode[taskDetailResponse](t, rec).Task
+	if len(view.Inputs) != 2 {
+		t.Fatalf("inputs = %+v", view.Inputs)
+	}
+	if view.Inputs[0].Kind != "file" || view.Inputs[0].URI != "file:///tmp/spec.md" ||
+		view.Inputs[0].Metadata["role"] != "spec" {
+		t.Fatalf("first input = %+v", view.Inputs[0])
+	}
+	if view.Inputs[1].Kind != "url" || view.Inputs[1].SHA256 != "cafe" || view.Inputs[1].Size != 42 {
+		t.Fatalf("second input = %+v", view.Inputs[1])
+	}
+
+	invalid := []string{
+		`{"goal":"x","inputs":[{"uri":"ftp://example.com/x"}]}`,
+		`{"goal":"x","inputs":[{"uri":"file:///tmp/a b"}]}`,
+		`{"goal":"x","inputs":[{"uri":"file:///tmp/dup"},{"uri":"file:///tmp/dup"}]}`,
+		`{"goal":"x","inputs":[{"uri":""}]}`,
+	}
+	for _, payload := range invalid {
+		rec = doJSON(t, srv, http.MethodPost, "/v1/tasks", payload, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid inputs status = %d body = %s payload = %s", rec.Code, rec.Body.String(), payload)
+		}
+		if errBody := decode[errorBody](t, rec); errBody.Error.Code != "invalid_request" {
+			t.Fatalf("invalid inputs code = %q", errBody.Error.Code)
+		}
+	}
+}

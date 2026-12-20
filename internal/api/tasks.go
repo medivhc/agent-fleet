@@ -31,6 +31,7 @@ type createTaskRequest struct {
 	To               string                   `json:"to,omitempty"` // platoon target hint (§12.8)
 	ParentID         *string                  `json:"parent_id"`
 	Capabilities     domain.CapabilityRequest `json:"capabilities"`
+	Inputs           []domain.ArtifactRef     `json:"inputs,omitempty"`
 	Priority         *int                     `json:"priority"`
 	MaxAttempts      *int                     `json:"max_attempts"`
 	MaxInfraFailures *int                     `json:"max_infra_failures"`
@@ -152,6 +153,12 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	inputs, err := domain.NormalizeInputArtifacts(req.Inputs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
+		return
+	}
+
 	priority := 0
 	if req.Priority != nil {
 		priority = *req.Priority
@@ -261,6 +268,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		Goal:             req.Goal,
 		Acceptance:       req.Acceptance,
 		Capabilities:     req.Capabilities,
+		Inputs:           inputs,
 		Priority:         priority,
 		State:            domain.TaskQueued,
 		MaxAttempts:      maxAttempts,

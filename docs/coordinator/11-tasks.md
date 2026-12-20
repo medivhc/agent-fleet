@@ -122,3 +122,14 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
   的父任务不删除；`audit_events` 不自动删除。
 - 实现与测试见
   [`28-storage-retention-backup.md`](28-storage-retention-backup.md)。
+
+## 10. W-33 补记：任务输入引用 `inputs`
+
+- `POST /v1/tasks` 新增可选 `inputs: []ArtifactRef`，由
+  `domain.NormalizeInputArtifacts` 严格校验：允许 `http(s)://`/`file://`，
+  拒绝空白/控制字符、非法 UTF-8、超长 URI/kind/metadata、重复 URI 与超过 64 条，
+  空 `kind` 归一 `file`；非法请求返回 `400 invalid_request`（不像结果 artifacts
+  那样静默丢弃调用方数据）。
+- 归一化结果写入 `tasks.inputs_json` 并通过 `taskView.Inputs` 在详情/列表返回；
+  dispatcher 的 turn input 在首次派发和重试 attempt 中都会带上这些 URI。
+- 实现与测试见 [`34-task-inputs.md`](34-task-inputs.md)。
