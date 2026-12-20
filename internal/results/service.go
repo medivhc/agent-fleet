@@ -151,7 +151,11 @@ func (s *Service) ReportAttempt(ctx context.Context, taskID domain.TaskID, rep R
 	}
 	finished.Result = &result
 
-	if err := s.deps.Store.FinishAttempt(ctx, finished, result); err != nil {
+	// The attempt and its declared artifact references commit in one
+	// transaction (§9.2/§11.2): a failure can never leave a terminal attempt
+	// whose references were silently dropped, and a replayed report loses the
+	// attempt CAS before it can add duplicate rows.
+	if _, err := s.deps.Store.FinishAttemptWithArtifacts(ctx, finished, result, result.Artifacts); err != nil {
 		if errors.Is(err, domain.ErrConflict) {
 			cur, getErr := s.deps.Store.GetTask(ctx, taskID)
 			if getErr != nil {

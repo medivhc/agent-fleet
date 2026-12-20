@@ -41,6 +41,9 @@ type Store interface {
 	UpdateAttempt(ctx context.Context, a domain.Attempt, expectState domain.AttemptState) error
 	ListAttempts(ctx context.Context, taskID domain.TaskID) ([]domain.Attempt, error)
 	FinishAttempt(ctx context.Context, a domain.Attempt, r domain.TaskResult) error
+	FinishAttemptWithArtifacts(ctx context.Context, a domain.Attempt, r domain.TaskResult, refs []domain.ArtifactRef) (int, error)
+	PutArtifacts(ctx context.Context, taskID domain.TaskID, attemptID domain.AttemptID, refs []domain.ArtifactRef) (int, error)
+	ListArtifacts(ctx context.Context, taskID domain.TaskID) ([]ArtifactRecord, error)
 	AppendTaskEvent(ctx context.Context, e domain.TaskEvent) (int64, error)
 	ListTaskEvents(ctx context.Context, id domain.TaskID, after int64, limit int) ([]domain.TaskEvent, int64, error)
 	PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord) error

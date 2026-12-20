@@ -57,7 +57,7 @@ go run ./cmd/agent-fleet coord --config ./config.example.json
 
 `coord` 启动时获取 `<data_dir>/coordinator.lock`（已被占用时退出码 `3`）与
 `coordinator_lease` 租约，提供 `/v1/healthz`、`/v1/version`、`/v1/nodes` 节点管理、
-`/v1/tasks` 任务/事件/取消/重试/结果回报/`handoff`/`migrations` 与 `/v1/audit/verify`、`/v1/audit/events`
+`/v1/tasks` 任务/事件/取消/重试/结果回报/`handoff`/`migrations`/`artifacts` 与 `/v1/audit/verify`、`/v1/audit/events`
 审计 API，并自动运行心跳探测、调度派发、自动逻辑迁移与对账循环。配置 `api_token_file` 后除
 `/v1/healthz`、`/v1/version` 外的 API 都要求 `Authorization: Bearer <token>`；
 非 loopback 监听必须配置该文件。
@@ -119,3 +119,14 @@ W-29 物理会话迁移已完成：`internal/runtime` 定义版本化 `SessionBu
 `migration_mode=physical` 与旧/新 session）；运行时未实现导出/导入时自动回退
 逻辑迁移，`doctor` 显示 `physical_migration=unsupported`。实现说明见
 [`docs/coordinator/29-physical-migration.md`](docs/coordinator/29-physical-migration.md)。
+
+## W-30 补记
+
+W-30 结果 artifact 引用持久化已完成：`artifacts` 表自 W-02 起只有 schema 与
+W-28 归档读取、没有任何写入路径，声明引用只留在 `result_json` 里。现在
+`store.PutArtifacts`/`ListArtifacts` 提供确定性 `art_` id（`sha256(attempt+uri)`）、
+`INSERT OR IGNORE` 幂等写入与按任务读取，迁移 `0006` 增加
+`(attempt_id, uri)` 唯一索引兜底；`results.ReportAttempt` 用 `FinishAttemptWithArtifacts` 在同一事务里
+落 attempt 终态与允许列表过滤后的引用（`ftp://` 等不落库、重复上报不新增行、
+`verified` 恒 false），新增只读端点 `GET /v1/tasks/{id}/artifacts`。实现说明见
+[`docs/coordinator/30-artifacts.md`](docs/coordinator/30-artifacts.md)。

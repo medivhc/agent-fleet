@@ -263,3 +263,54 @@ func TestDispatcherSubmitRejectionIsTerminal(t *testing.T) {
 		t.Fatalf("task after rejected submit = %+v last_error=%+v", task, task.LastError)
 	}
 }
+
+// TestDispatcherPersistsPlatoonArtifacts covers W-30 for the platoon executor:
+// declared references in a platoon snapshot are sanitized by the adapter and
+// then persisted by the shared results service, exactly like agent-runtime.
+func TestDispatcherPersistsPlatoonArtifacts(t *testing.T) {
+	finished := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	sp := newScriptedPlatoon(t, "",
+		[]scriptedResponse{resp(http.StatusAccepted, TaskSnapshot{ID: "pt_art", Status: "accepted"})},
+		[]scriptedResponse{
+			resp(http.StatusOK, TaskSnapshot{
+				ID: "pt_art", Status: "succeeded", UpdatedAt: &finished,
+				Result: &Result{
+					Summary: "platoon done",
+					Artifacts: []domain.ArtifactRef{
+						{Kind: "file", URI: "file:///tmp/platoon/out.json", SHA256: "feed", Size: 5},
+						{Kind: "evil", URI: "ftp://example.com/skip"},
+					},
+				},
+			}),
+		},
+		nil,
+	)
+	fx := newDispatcherFixture(t, "tsk_platoon_art")
+	d := newDispatcherUnderTest(t, sp, "", fx)
+
+	out, err := d.Dispatch(context.Background(), fx.cl.Task, fx.node, fx.cl.Attempt)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if out.State != domain.AttemptSucceeded {
+		t.Fatalf("attempt = %+v", out)
+	}
+
+	recs, err := fx.db.ListArtifacts(context.Background(), fx.cl.Task.ID)
+	if err != nil {
+		t.Fatalf("ListArtifacts: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("persisted artifacts = %d, want 1 (ftp dropped): %+v", len(recs), recs)
+	}
+	rec := recs[0]
+	if rec.URI != "file:///tmp/platoon/out.json" || rec.SHA256 != "feed" || rec.Size != 5 {
+		t.Fatalf("artifact = %+v", rec)
+	}
+	if rec.AttemptID == nil || *rec.AttemptID != fx.cl.Attempt.ID {
+		t.Fatalf("attempt id = %v, want %s", rec.AttemptID, fx.cl.Attempt.ID)
+	}
+	if rec.Verified || rec.Metadata["unverified"] != "true" {
+		t.Fatalf("artifact must be unverified: %+v", rec)
+	}
+}

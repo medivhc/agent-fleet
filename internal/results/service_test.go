@@ -688,3 +688,63 @@ func TestReportJSONResultValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestReportAttemptPersistsDeclaredArtifacts(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewDB(t)
+	clock := testutil.NewFakeClock(time.Unix(1_700_000_000, 0).UTC())
+	svc := newService(t, db, clock, 0)
+	task := runningTask(t, db, "tsk_art_report", nil, "none", clock.Now())
+
+	updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+		AttemptID: "att_tsk_art_report", State: domain.AttemptSucceeded,
+		Result: domain.TaskResult{
+			Summary: "done",
+			Artifacts: []domain.ArtifactRef{
+				{Kind: "file", URI: "file:///tmp/report.json", SHA256: "deadbeef", Size: 7},
+				{Kind: "url", URI: "https://example.com/out"},
+				{Kind: "evil", URI: "ftp://example.com/dropped"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReportAttempt: %v", err)
+	}
+	if updated.State != domain.TaskSucceeded {
+		t.Fatalf("state = %s", updated.State)
+	}
+
+	recs, err := db.ListArtifacts(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("ListArtifacts: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("persisted artifacts = %d, want 2 (ftp dropped): %+v", len(recs), recs)
+	}
+	for _, rec := range recs {
+		if rec.AttemptID == nil || *rec.AttemptID != "att_tsk_art_report" {
+			t.Fatalf("attempt id = %v", rec.AttemptID)
+		}
+		if rec.Verified {
+			t.Fatalf("artifact must be unverified: %+v", rec)
+		}
+		if rec.Metadata["unverified"] != "true" {
+			t.Fatalf("metadata = %+v", rec.Metadata)
+		}
+	}
+
+	// A duplicate report is idempotent and must not duplicate artifact rows.
+	if _, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+		AttemptID: "att_tsk_art_report", State: domain.AttemptSucceeded,
+		Result: domain.TaskResult{Summary: "done again"},
+	}); !errors.Is(err, results.ErrAlreadyFinished) {
+		t.Fatalf("duplicate report err = %v", err)
+	}
+	recs, err = db.ListArtifacts(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("duplicate report changed artifacts: %+v", recs)
+	}
+}

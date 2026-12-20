@@ -138,3 +138,13 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
 - 调度器 `runWorker`/`reconcileTick` 通过 `registry.DispatchRecorder` 上报终态，
   审计写 `node.degraded`/`node.quarantined` 并同步 `fleet_node_healthy` 指标；
   实现说明见 [`26-node-circuit-breaker.md`](26-node-circuit-breaker.md)。
+
+## 9. W-30 补记：artifact 引用持久化
+
+- W-30 起 `results.ReportAttempt` 用 `store.FinishAttemptWithArtifacts` 在同一事务里
+  落 attempt 终态与允许列表过滤后的 `result.artifacts`（`artifacts` 表），
+  重复上报不新增行、写引用失败不会留下已终态却丢引用的 attempt；
+  该表此前只有 schema 与归档读取、没有任何写入路径。
+- 新增只读端点 `GET /v1/tasks/{id}/artifacts` 按任务枚举引用；
+  `verified` 恒为 false（只记录不抓取）。
+- 实现说明见 [`30-artifacts.md`](30-artifacts.md)。
