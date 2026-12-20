@@ -31,6 +31,7 @@ const (
 	EventTaskSucceeded     = "task.succeeded"
 	EventTaskFailed        = "task.failed"
 	EventTaskCancelled     = "task.cancelled"
+	EventTaskCancelError   = "cancel_error"
 	EventTaskAwaitingHuman = "task.awaiting_human"
 )
 

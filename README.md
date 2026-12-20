@@ -159,3 +159,18 @@ W-31 artifact 列表分页与声明上限已完成：W-30 的 `GET /v1/tasks/{id
 `idx_artifacts_task_page`；`artifacts` 不单独清理（`task_id` 级联删除、
 `attempt_id` SET NULL 后引用保留）。实现说明见
 [`docs/coordinator/31-artifacts-pagination.md`](docs/coordinator/31-artifacts-pagination.md)。
+
+## W-32 补记
+
+W-32 异步有界取消与 `cancel_error` 事件已完成：补齐 DESIGN §5.4 的取消语义。
+`scheduler.Cancel` 在 `Store.CancelTask` 提交任务树终态与 active attempts `lost`
+后立即返回，不再同步逐个等待 runtime cancel；每个带 session 的 active attempt 在
+后台 goroutine 中用独立于 HTTP 请求的上下文调用 `Dispatcher.Cancel`，受
+`scheduler.Options.CancelTimeout`（默认 5s）约束并并行执行。仅
+`healthy`/`degraded`/`draining` 节点发 runtime 取消（离线/隔离/待定节点维持
+`lost`；`draining` 允许取消以支撑 W-31 `drain cancel_running`）。runtime 取消失败
+或超时会追加稳定事件 `cancel_error`（payload 含 task/attempt/node/session/error），
+不改变任务/attempt 终态且可通过 `GET /v1/tasks/{id}/events` 回放；`Stop` 在
+shutdown grace 内等待后台取消 goroutine。fake runtime 新增 `SetFailCancel` 故障
+注入，新增 scheduler 单元测试与 HTTP/SSE e2e。实现说明见
+[`docs/coordinator/33-async-cancel-error.md`](docs/coordinator/33-async-cancel-error.md)。

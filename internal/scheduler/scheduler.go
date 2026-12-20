@@ -58,6 +58,9 @@ type Options struct {
 	// reconcile/retry behavior. Zero values use production defaults.
 	AutoMigrateBackoff     time.Duration
 	AutoMigrateMaxFailures int
+	// CancelTimeout bounds the asynchronous runtime cancel call made after a
+	// task tree is committed cancelled (§5.4). Zero uses the 5s default.
+	CancelTimeout time.Duration
 }
 
 // Service is the command surface exposed to api.
@@ -102,6 +105,7 @@ const (
 	defaultAutoMigrateBackoff     = 5 * time.Second
 	defaultAutoMigrateMaxFailures = 3
 	autoMigrationStaleAfter       = 30 * time.Second
+	defaultCancelTimeout          = 5 * time.Second
 )
 
 type scheduler struct {
@@ -116,6 +120,7 @@ type scheduler struct {
 
 	loops   sync.WaitGroup
 	workers sync.WaitGroup
+	bg      sync.WaitGroup
 	sem     chan struct{}
 	wake    chan struct{}
 	owner   string
@@ -166,6 +171,9 @@ func New(deps Deps) Service {
 	}
 	if deps.Options.AutoMigrateMaxFailures <= 0 {
 		deps.Options.AutoMigrateMaxFailures = defaultAutoMigrateMaxFailures
+	}
+	if deps.Options.CancelTimeout <= 0 {
+		deps.Options.CancelTimeout = defaultCancelTimeout
 	}
 	if deps.Dispatcher == nil && deps.Store != nil && deps.Results != nil && deps.Runtime != nil {
 		deps.Dispatcher = NewHTTPDispatcher(DispatcherDeps{
@@ -229,6 +237,7 @@ func (s *scheduler) Stop(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.workers.Wait()
+		s.bg.Wait()
 		close(done)
 	}()
 	select {
@@ -1122,24 +1131,108 @@ func (s *scheduler) holdTaskForHuman(ctx context.Context, taskID domain.TaskID, 
 	}
 }
 
-// Cancel recursively cancels the task tree in SQLite, then best-effort cancels
-// the runtime sessions of every active attempt that was part of the tree.
+// Cancel recursively cancels the task tree in SQLite, then schedules
+// best-effort runtime cancellation in the background (§5.4). The task tree is
+// terminal before this method returns; runtime failures become cancel_error
+// events and never block the caller or change the terminal state.
 func (s *scheduler) Cancel(ctx context.Context, taskID domain.TaskID) (int, error) {
 	active := s.collectActiveAttempts(ctx, taskID)
 	n, err := s.deps.Store.CancelTask(ctx, taskID, "api")
 	if err != nil {
 		return n, err
 	}
-	if s.deps.Dispatcher != nil {
-		for _, a := range active {
-			if cerr := s.deps.Dispatcher.Cancel(ctx, a); cerr != nil {
-				s.deps.Logger.Warn("runtime cancel failed",
-					"task_id", a.TaskID, "attempt_id", a.ID, "err", cerr)
-			}
-		}
-	}
 	s.signalWake()
+	if s.deps.Dispatcher != nil && len(active) > 0 {
+		s.cancelRuntimeAsync(ctx, active)
+	}
 	return n, nil
+}
+
+// cancelRuntimeAsync fans out one bounded background cancel per active attempt.
+// The context is detached from the HTTP request because the caller returns
+// before runtime cancellation completes. Nodes that are unreachable are
+// skipped: Store.CancelTask already marked their attempts lost.
+func (s *scheduler) cancelRuntimeAsync(parent context.Context, attempts []domain.Attempt) {
+	base := context.WithoutCancel(parent)
+	for _, a := range attempts {
+		if !s.nodeReachableForCancel(base, a.NodeID) {
+			s.deps.Logger.Debug("skipping runtime cancel on unreachable node",
+				"task_id", a.TaskID, "attempt_id", a.ID, "node_id", a.NodeID)
+			continue
+		}
+		tracked := s.trackBackground()
+		go func(a domain.Attempt) {
+			if tracked {
+				defer s.bg.Done()
+			}
+			s.cancelRuntimeAttempt(base, a)
+		}(a)
+	}
+}
+
+// trackBackground registers a background cancel with Stop unless the scheduler
+// is not running, in which case there is no Stop wait group to attach to.
+func (s *scheduler) trackBackground() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running {
+		return false
+	}
+	s.bg.Add(1)
+	return true
+}
+
+func (s *scheduler) nodeReachableForCancel(ctx context.Context, id domain.NodeID) bool {
+	if id == "" || s.deps.Store == nil {
+		return false
+	}
+	n, err := s.deps.Store.GetNode(ctx, id)
+	if err != nil {
+		return false
+	}
+	// Draining nodes still accept cancellation for their running attempts
+	// (W-31 drain cancel_running); offline/quarantined/pending nodes do not.
+	switch n.Status {
+	case domain.NodeHealthy, domain.NodeDegraded, domain.NodeDraining:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *scheduler) cancelRuntimeAttempt(base context.Context, a domain.Attempt) {
+	timeout := s.deps.Options.CancelTimeout
+	if timeout <= 0 {
+		timeout = defaultCancelTimeout
+	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
+	if err := s.deps.Dispatcher.Cancel(ctx, a); err != nil {
+		s.recordCancelError(a, err)
+	}
+}
+
+func (s *scheduler) recordCancelError(a domain.Attempt, cancelErr error) {
+	now := s.deps.Clock.Now().UTC()
+	payload, _ := json.Marshal(map[string]any{
+		"task_id":    string(a.TaskID),
+		"attempt_id": string(a.ID),
+		"attempt":    a.Number,
+		"node_id":    string(a.NodeID),
+		"session_id": a.RuntimeSessionID,
+		"error":      cancelErr.Error(),
+	})
+	opCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := s.deps.Store.AppendTaskEvent(opCtx, domain.TaskEvent{
+		TaskID: a.TaskID, AttemptID: &a.ID, Type: domain.EventTaskCancelError,
+		Payload: payload, CreatedAt: now,
+	}); err != nil {
+		s.deps.Logger.Warn("record cancel_error event failed",
+			"task_id", a.TaskID, "attempt_id", a.ID, "err", err)
+	}
+	s.deps.Logger.Warn("runtime cancel failed",
+		"task_id", a.TaskID, "attempt_id", a.ID, "node_id", a.NodeID, "err", cancelErr)
 }
 
 // Retry is the operator retry command: failed/awaiting_human -> queued. The

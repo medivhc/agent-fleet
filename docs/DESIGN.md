@@ -874,6 +874,12 @@ MVP 事件类型（稳定字符串，测试可断言）：
 - `task.progress` 不是逐 token 持久化；默认每 500ms 或 4KiB 节流一次，避免 DB 膨胀。
 - 事件是审计/展示用途，**不承担状态恢复**；恢复以 `tasks`/`task_attempts` 为准。
 
+> **W-32 补记（`cancel_error` 事件）**：异步 runtime 取消失败会向任务事件流追加
+> `cancel_error` 事件（稳定字符串 `cancel_error`，不属于任务状态迁移，不改变终态）；
+> payload 含 `task_id`/`attempt_id`/`attempt`/`node_id`/`session_id`/`error`，SSE
+> 客户端按普通事件回放。见
+> [`docs/coordinator/33-async-cancel-error.md`](coordinator/33-async-cancel-error.md)。
+
 ---
 
 ## 5. 任务生命周期与状态机
@@ -955,6 +961,17 @@ queued ──route──▶ scheduled ──dispatch──▶ dispatching ──
 4. 返回 `202 {"cancelled_tasks": N}`；已在终态的任务返回 `200` 且不重复计数。
 5. 取消不等待 runtime 真正停止（有上限 5s 的后台等待）；任务状态先落终态，避免
    用户等待。若 runtime 取消失败，记录 `cancel_error` 事件，不影响终态。
+
+> **W-32 补记（异步取消与 `cancel_error` 落地）**：`Store.CancelTask` 仍先在同一事务
+> 提交任务树终态、active attempts `lost` 与 `task.cancelled`；`scheduler.Cancel`
+> 随即返回，并用 `context.WithoutCancel` 将每个 active attempt 的 runtime 取消放到
+> 后台 goroutine，受 `scheduler.Options.CancelTimeout`（默认 5s，各 attempt 并行）
+> 上下文约束。`healthy`/`degraded`/`draining` 节点才发 runtime cancel
+> （`offline`/`quarantined`/`pending` 或缺失节点保持 `lost`，依靠崩溃恢复；
+> `draining` 仍可取消以支持 W-31 `drain cancel_running`）。runtime 取消失败追加
+> 稳定类型 `cancel_error` 事件（payload：`task_id`、`attempt_id`、`attempt`、
+> `node_id`、`session_id`、`error`），不改变终态且可在 SSE 事件流回放。实现说明见
+> [`docs/coordinator/33-async-cancel-error.md`](coordinator/33-async-cancel-error.md)。
 
 ### 5.5 父子任务与汇聚
 
@@ -1298,6 +1315,12 @@ Idempotency-Key: fleet-tsk_...-attempt-1-turn
   `error=task_timeout`，按策略决定是否重试（默认不重试，避免无限烧钱）。
 - 不在 fleet 里实现 provider 重试；provider 重试属于 agent-runtime（它已有 4 次
   指数退避）。fleet 只处理 turn 级失败。
+
+> **W-32 补记（取消超时口径）**：§5.4 的后台取消上限由
+> `scheduler.Options.CancelTimeout`（默认 5s）执行，调度器路径传给
+> `Dispatcher.Cancel` 的上下文以此封顶；`HTTPDispatcher.Cancel` 内部 15s 请求超时
+> 仍作为直接调用或无更短 deadline 时的上限。超时/失败记录 `cancel_error`，任务
+> 保持终态。见 [`docs/coordinator/33-async-cancel-error.md`](coordinator/33-async-cancel-error.md)。
 
 ### 8.6 错误分类与重试矩阵
 

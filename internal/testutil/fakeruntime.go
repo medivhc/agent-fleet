@@ -42,6 +42,7 @@ type FakeRuntime struct {
 	sseAfterIDs       []int64
 	submitted         []SubmittedTurn
 	cancelCalls       int
+	failCancel        bool
 	createInputs      []runtime.CreateSessionRequest
 	usage             domain.Usage
 	exportUnsupported bool
@@ -254,6 +255,13 @@ func (f *FakeRuntime) SetFailSubmitTurn(fail bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failSubmit = fail
+}
+
+// SetFailCancel makes POST /v1/sessions/{id}/cancel return 500 until cleared.
+func (f *FakeRuntime) SetFailCancel(fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failCancel = fail
 }
 
 // SetExportUnsupported makes GET /v1/sessions/{id}/export return 501 so tests
@@ -863,6 +871,10 @@ func (f *FakeRuntime) handleCancel(w http.ResponseWriter, r *http.Request) {
 	s, ok := f.sessions[sessionID]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "session_not_found", "session not found", false)
+		return
+	}
+	if f.failCancel {
+		writeErr(w, http.StatusInternalServerError, "cancel_failed", "injected cancel failure", true)
 		return
 	}
 	f.cancelCalls++
