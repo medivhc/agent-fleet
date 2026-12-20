@@ -69,6 +69,7 @@ type Config struct {
 	Dispatcher    DispatcherConfig    `json:"dispatcher"`
 	AutoMigration AutoMigrationConfig `json:"auto_migration"`
 	Platoon       PlatoonConfig       `json:"platoon"`
+	Storage       StorageConfig       `json:"storage"`
 }
 
 // DispatcherConfig selects the execution dispatcher and tunes its runtime
@@ -155,6 +156,28 @@ func defaultPlatoonNode() PlatoonNodeConfig {
 		MaxConcurrent: 4,
 		Weight:        1,
 	}
+}
+
+// StorageConfig controls SQLite maintenance, retention and startup integrity
+// checks (§11.5, §11.6). ArchiveDir defaults to <data_dir>/archive when empty.
+type StorageConfig struct {
+	CleanupInterval          Duration `json:"cleanup_interval"`
+	IdempotencySweepInterval Duration `json:"idempotency_sweep_interval"`
+	TaskEventRetention       Duration `json:"task_event_retention"`
+	TerminalTaskRetention    Duration `json:"terminal_task_retention"`
+	CleanupBatchSize         int      `json:"cleanup_batch_size"`
+	WALCheckpointInterval    Duration `json:"wal_checkpoint_interval"`
+	IntegrityCheck           string   `json:"integrity_check"`
+	ArchiveDir               string   `json:"archive_dir"`
+}
+
+// EffectiveArchiveDir returns the configured archive directory or the default
+// <data_dir>/archive beside the SQLite database.
+func (c Config) EffectiveArchiveDir() string {
+	if strings.TrimSpace(c.Storage.ArchiveDir) != "" {
+		return c.Storage.ArchiveDir
+	}
+	return filepath.Join(c.DataDir, "archive")
 }
 
 // UnmarshalJSON keeps per-node defaults for every upstream entry while still
@@ -268,6 +291,15 @@ func Default() Config {
 			},
 			Node: defaultPlatoonNode(),
 		},
+		Storage: StorageConfig{
+			CleanupInterval:          Duration(10 * time.Minute),
+			IdempotencySweepInterval: Duration(10 * time.Minute),
+			TaskEventRetention:       Duration(90 * 24 * time.Hour),
+			TerminalTaskRetention:    Duration(180 * 24 * time.Hour),
+			CleanupBatchSize:         1000,
+			WALCheckpointInterval:    Duration(5 * time.Minute),
+			IntegrityCheck:           "quick",
+		},
 	}
 }
 
@@ -348,6 +380,15 @@ func (c *Config) normalize() error {
 		c.Dispatcher.Mode = "agent-runtime"
 	}
 	c.Dispatcher.Mode = strings.TrimSpace(c.Dispatcher.Mode)
+	if c.Storage.ArchiveDir != "" {
+		if c.Storage.ArchiveDir, err = expandHome(c.Storage.ArchiveDir); err != nil {
+			return err
+		}
+	}
+	c.Storage.IntegrityCheck = strings.ToLower(strings.TrimSpace(c.Storage.IntegrityCheck))
+	if c.Storage.IntegrityCheck == "" {
+		c.Storage.IntegrityCheck = "quick"
+	}
 	c.Platoon.Endpoint = strings.TrimSpace(c.Platoon.Endpoint)
 	c.Platoon.DefaultTo = strings.TrimSpace(c.Platoon.DefaultTo)
 	c.Platoon.Node.ID = strings.TrimSpace(c.Platoon.Node.ID)
@@ -619,6 +660,30 @@ func (c Config) Validate() error {
 				add("%s.poll.jitter must be within [0,1]", where)
 			}
 		}
+	}
+
+	if c.Storage.CleanupInterval.Std() <= 0 {
+		add("storage.cleanup_interval must be > 0")
+	}
+	if c.Storage.IdempotencySweepInterval.Std() <= 0 {
+		add("storage.idempotency_sweep_interval must be > 0")
+	}
+	if c.Storage.TaskEventRetention.Std() <= 0 {
+		add("storage.task_event_retention must be > 0")
+	}
+	if c.Storage.TerminalTaskRetention.Std() <= 0 {
+		add("storage.terminal_task_retention must be > 0")
+	}
+	if c.Storage.CleanupBatchSize < 1 || c.Storage.CleanupBatchSize > 1000 {
+		add("storage.cleanup_batch_size must be within [1,1000]")
+	}
+	if c.Storage.WALCheckpointInterval.Std() <= 0 {
+		add("storage.wal_checkpoint_interval must be > 0")
+	}
+	switch c.Storage.IntegrityCheck {
+	case "off", "quick", "full":
+	default:
+		add("storage.integrity_check must be off, quick or full")
 	}
 
 	seen := make(map[string]bool, len(c.Nodes))

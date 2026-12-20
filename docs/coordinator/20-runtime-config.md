@@ -134,3 +134,15 @@ default_to、是否配置 token，并检查 `token_file` 存在性（不输出 t
   `backpressure: max_running=... max_queue=... issuer_max_running=...`。
 - 其余优先级/老化/原因事件实现见
   [`27-backpressure-fairness-priority.md`](27-backpressure-fairness-priority.md)。
+
+## 8. W-28 补记：存储维护配置
+
+- 配置新增 `storage` 块：`cleanup_interval`（默认 10m）、
+  `idempotency_sweep_interval`（10m）、`task_event_retention`（2160h/90 天）、
+  `terminal_task_retention`（4320h/180 天）、`cleanup_batch_size`（默认/上限
+  1000）、`wal_checkpoint_interval`（5m）、`integrity_check`（`off|quick|full`，
+  默认 `quick`）、`archive_dir`（支持 `~`，留空默认 `<data_dir>/archive`）。
+- `coord` 接线启动完整性检查、启动 WAL checkpoint 与 `internal/maintenance`
+  周期清理；`doctor` 输出 `storage:` 摘要；CLI 新增 `backup --out`。
+- 实现说明见
+  [`28-storage-retention-backup.md`](28-storage-retention-backup.md)。

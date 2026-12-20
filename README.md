@@ -95,3 +95,16 @@ W-27 背压、公平与优先级老化已完成：调度器 claim 按有效优�
 使用空闲容量；无候选节点/超限排队写 `no_capacity`/`issuer_max_running` 原因与
 去重 `task.queued` 事件。实现说明见
 [`docs/coordinator/27-backpressure-fairness-priority.md`](docs/coordinator/27-backpressure-fairness-priority.md)。
+
+## W-28 补记
+
+W-28 存储保留、清理、完整性与在线备份已完成：新增 `storage.*` 配置
+（清理/幂等清理间隔、事件 90 天与终态任务 180 天默认保留期、批大小 ≤1000、
+WAL checkpoint、完整性模式、归档目录）；`coord` 启动执行 `PRAGMA quick_check`
+/ `integrity_check`（损坏拒绝启动并输出 DB 路径）与 `wal_checkpoint(TRUNCATE)`，
+并启动低频维护 goroutine 分批清理过期 `task_events`/`idempotency_keys`、将旧终态
+任务连同 attempts/events/migrations/artifacts 归档为 JSONL 后级联删除（不删除
+活跃任务与 `audit_events`，`awaiting_human` 与有活跃子任务的父任务保留）；
+新增 `agent-fleet backup --config ... --out ...` 通过 `VACUUM INTO` 生成 0600
+一致性在线快照。实现说明见
+[`docs/coordinator/28-storage-retention-backup.md`](docs/coordinator/28-storage-retention-backup.md)。

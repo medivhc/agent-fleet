@@ -14,6 +14,7 @@ import (
 // DB is the SQLite-backed Store. The write handle is capped at one connection
 // so all writes serialize; reads use a separate pool. WAL lets them coexist.
 type DB struct {
+	path  string
 	write *sql.DB
 	read  *sql.DB
 }
@@ -33,19 +34,19 @@ func Open(ctx context.Context, path string) (*DB, error) {
 
 	write, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("store: open write connection: %w", err)
+		return nil, fmt.Errorf("store: open write connection %s: %w", path, err)
 	}
 	write.SetMaxOpenConns(1)
 	write.SetMaxIdleConns(1)
 	if err := write.PingContext(ctx); err != nil {
 		_ = write.Close()
-		return nil, fmt.Errorf("store: ping database: %w", err)
+		return nil, fmt.Errorf("store: ping database %s: %w", path, err)
 	}
 
 	read, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		_ = write.Close()
-		return nil, fmt.Errorf("store: open read connection: %w", err)
+		return nil, fmt.Errorf("store: open read connection %s: %w", path, err)
 	}
 	read.SetMaxOpenConns(4)
 	read.SetMaxIdleConns(4)
@@ -61,11 +62,11 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		if err := os.Chmod(path, 0o600); err != nil {
 			_ = write.Close()
 			_ = read.Close()
-			return nil, fmt.Errorf("store: chmod database: %w", err)
+			return nil, fmt.Errorf("store: chmod database %s: %w", path, err)
 		}
 	}
 
-	return &DB{write: write, read: read}, nil
+	return &DB{path: path, write: write, read: read}, nil
 }
 
 // Close closes both connection pools, reporting the first error.

@@ -25,6 +25,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/discovery"
 	"github.com/medivhc/agent-fleet/internal/domain"
 	"github.com/medivhc/agent-fleet/internal/id"
+	"github.com/medivhc/agent-fleet/internal/maintenance"
 	"github.com/medivhc/agent-fleet/internal/migration"
 	"github.com/medivhc/agent-fleet/internal/obs"
 	"github.com/medivhc/agent-fleet/internal/registry"
@@ -61,6 +62,8 @@ func run(args []string) int {
 		err = runDoctor(args[1:])
 	case "migrate":
 		err = runMigrate(args[1:])
+	case "backup":
+		err = runBackup(args[1:])
 	case "version":
 		fmt.Printf("agent-fleet %s (commit %s, built %s)\n", version, commit, buildDate)
 		return 0
@@ -83,11 +86,12 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `usage: agent-fleet <coord|doctor|migrate|version> [flags]
+	fmt.Fprint(os.Stderr, `usage: agent-fleet <coord|doctor|migrate|backup|version> [flags]
 
   coord    start the coordinator (health/version + node management)
   doctor   validate configuration and probe configured nodes
   migrate  apply embedded SQLite migrations and exit
+  backup   create an online SQLite backup with VACUUM INTO (--out required)
   version  print version/commit/build date
 `)
 }
@@ -132,13 +136,24 @@ func runCoord(args []string) error {
 	if !config.IsLoopbackListen(cfg.Listen) && apiToken == "" {
 		return fmt.Errorf("coord: listen %q is not loopback and API auth is not configured", cfg.Listen)
 	}
-	db, err := store.Open(context.Background(), filepath.Join(cfg.DataDir, "agent.db"))
+	dbPath := filepath.Join(cfg.DataDir, "agent.db")
+	db, err := store.Open(context.Background(), dbPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("coord: open database %s: %w", dbPath, err)
 	}
 	defer db.Close()
+	if cfg.Storage.IntegrityCheck != "off" {
+		if err := db.CheckIntegrity(context.Background(), cfg.Storage.IntegrityCheck != "full"); err != nil {
+			return fmt.Errorf("coord: refusing to start with database %s: %w", dbPath, err)
+		}
+	}
 	if err := db.Migrate(context.Background()); err != nil {
-		return err
+		return fmt.Errorf("coord: migrate database %s: %w", dbPath, err)
+	}
+	if res, err := db.CheckpointWAL(context.Background()); err != nil {
+		log.Warn("startup wal checkpoint failed", "err", err)
+	} else if res.Busy != 0 {
+		log.Warn("startup wal checkpoint busy", "log_frames", res.LogFrames, "checkpointed", res.Checkpointed)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -278,6 +293,22 @@ func runCoord(args []string) error {
 	if err := sched.Start(ctx); err != nil {
 		return fmt.Errorf("coord: start scheduler: %w", err)
 	}
+	maint := maintenance.New(db, maintenance.Options{
+		CleanupInterval:          cfg.Storage.CleanupInterval.Std(),
+		IdempotencySweepInterval: cfg.Storage.IdempotencySweepInterval.Std(),
+		TaskEventRetention:       cfg.Storage.TaskEventRetention.Std(),
+		TerminalTaskRetention:    cfg.Storage.TerminalTaskRetention.Std(),
+		BatchSize:                cfg.Storage.CleanupBatchSize,
+		WALCheckpointInterval:    cfg.Storage.WALCheckpointInterval.Std(),
+		ArchiveDir:               cfg.EffectiveArchiveDir(),
+		Logger:                   log,
+	})
+	maintDone := make(chan struct{})
+	go func() {
+		defer close(maintDone)
+		maint.Run(ctx)
+	}()
+	defer func() { <-maintDone }()
 	stopScheduler := func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace.Std())
 		defer cancel()
@@ -372,6 +403,11 @@ func runDoctor(args []string) error {
 		cfg.Dispatcher.FallbackPollInterval.Std(), cfg.Dispatcher.ProgressThrottle.Std())
 	fmt.Printf("auto_migration: backoff=%s max_failures=%d\n",
 		cfg.AutoMigration.Backoff.Std(), cfg.AutoMigration.MaxFailures)
+	fmt.Printf("storage: cleanup=%s idem_sweep=%s event_retention=%s task_retention=%s batch=%d wal_checkpoint=%s integrity=%s archive_dir=%s\n",
+		cfg.Storage.CleanupInterval.Std(), cfg.Storage.IdempotencySweepInterval.Std(),
+		cfg.Storage.TaskEventRetention.Std(), cfg.Storage.TerminalTaskRetention.Std(),
+		cfg.Storage.CleanupBatchSize, cfg.Storage.WALCheckpointInterval.Std(),
+		cfg.Storage.IntegrityCheck, cfg.EffectiveArchiveDir())
 	var hybridUpstreams []config.PlatoonUpstreamConfig
 	if cfg.Dispatcher.Mode == "hybrid" {
 		hybridUpstreams = cfg.EffectivePlatoonUpstreams()
@@ -462,6 +498,41 @@ func runDoctor(args []string) error {
 		return fmt.Errorf("doctor: %d node(s) failed", failures)
 	}
 	fmt.Println("doctor: ok")
+	return nil
+}
+
+func runBackup(args []string) error {
+	fs, cfgPath := newFlagSet("backup")
+	out := fs.String("out", "", "destination path for the SQLite backup file (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*out) == "" {
+		return errors.New("backup: --out is required")
+	}
+	dbPath := filepath.Join(cfg.DataDir, "agent.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("backup: source database %s: %w", dbPath, err)
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("backup: open source database %s: %w", dbPath, err)
+	}
+	defer db.Close()
+	if cfg.Storage.IntegrityCheck != "off" {
+		if err := db.CheckIntegrity(ctx, cfg.Storage.IntegrityCheck != "full"); err != nil {
+			return fmt.Errorf("backup: source database %s: %w", dbPath, err)
+		}
+	}
+	if err := db.Backup(ctx, *out); err != nil {
+		return err
+	}
+	fmt.Printf("backup: ok (%s)\n", *out)
 	return nil
 }
 

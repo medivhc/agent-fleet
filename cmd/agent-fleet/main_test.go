@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/medivhc/agent-fleet/internal/config"
@@ -12,6 +16,7 @@ import (
 	"github.com/medivhc/agent-fleet/internal/results"
 	"github.com/medivhc/agent-fleet/internal/runtime/platoon"
 	"github.com/medivhc/agent-fleet/internal/scheduler"
+	"github.com/medivhc/agent-fleet/internal/store"
 	"github.com/medivhc/agent-fleet/internal/testutil"
 )
 
@@ -170,4 +175,79 @@ func TestHybridDispatcherAndNodeSpecsWithUpstreams(t *testing.T) {
 	if _, err := buildDispatcher(cfg, db, res, nil, log); err == nil {
 		t.Fatal("expected duplicate upstream node id to fail")
 	}
+}
+
+func TestBackupCommandCreatesOnlineSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	dbPath := filepath.Join(dir, "agent.db")
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeMainTestConfig(t, dir)
+
+	out := filepath.Join(dir, "backups", "snapshot.db")
+	if err := runBackup([]string{"--config", cfgPath, "--out", out}); err != nil {
+		t.Fatalf("runBackup: %v", err)
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatalf("backup file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode = %o, want 600", info.Mode().Perm())
+	}
+	snap, err := store.Open(ctx, out)
+	if err != nil {
+		t.Fatalf("open backup: %v", err)
+	}
+	if err := snap.CheckIntegrity(ctx, true); err != nil {
+		t.Fatalf("backup integrity: %v", err)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBackup([]string{"--config", cfgPath, "--out", out}); err == nil {
+		t.Fatal("expected backup over existing file to fail")
+	}
+	if err := runBackup([]string{"--config", cfgPath}); err == nil {
+		t.Fatal("expected backup without --out to fail")
+	}
+}
+
+func TestCoordRefusesCorruptDatabaseWithPath(t *testing.T) {
+	dir := t.TempDir()
+	corrupt := append([]byte(nil), []byte("this is not a sqlite database file ")...)
+	for len(corrupt) < 4096 {
+		corrupt = append(corrupt, byte(len(corrupt)))
+	}
+	dbPath := filepath.Join(dir, "agent.db")
+	if err := os.WriteFile(dbPath, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeMainTestConfig(t, dir)
+	err := runCoord([]string{"--config", cfgPath})
+	if err == nil {
+		t.Fatal("expected corrupt database to refuse startup")
+	}
+	if !strings.Contains(err.Error(), dbPath) && !strings.Contains(err.Error(), "agent.db") {
+		t.Fatalf("startup error does not name database path: %v", err)
+	}
+}
+
+func writeMainTestConfig(t *testing.T, dir string) string {
+	t.Helper()
+	body := `{"coordinator_id":"fleet-test","listen":"127.0.0.1:7420","data_dir":` + strconv.Quote(dir) + `}`
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

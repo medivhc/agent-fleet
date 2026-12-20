@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -386,5 +387,75 @@ func TestIssuerMaxRunningConfig(t *testing.T) {
 	}`)
 	if _, err := Load(bad); err == nil {
 		t.Fatal("expected issuer_max_running=0 to be rejected")
+	}
+}
+
+func TestStorageConfigDefaultsOverridesAndValidation(t *testing.T) {
+	def := Default()
+	if def.Storage.CleanupInterval.Std() != 10*time.Minute ||
+		def.Storage.IdempotencySweepInterval.Std() != 10*time.Minute ||
+		def.Storage.TaskEventRetention.Std() != 90*24*time.Hour ||
+		def.Storage.TerminalTaskRetention.Std() != 180*24*time.Hour ||
+		def.Storage.CleanupBatchSize != 1000 ||
+		def.Storage.WALCheckpointInterval.Std() != 5*time.Minute ||
+		def.Storage.IntegrityCheck != "quick" {
+		t.Fatalf("default storage config = %+v", def.Storage)
+	}
+	dir := t.TempDir()
+	path := writeConfig(t, `{
+		"coordinator_id": "fleet-test",
+		"listen": "127.0.0.1:7421",
+		"data_dir": "`+dir+`",
+		"storage": {
+			"cleanup_interval": "2m",
+			"idempotency_sweep_interval": "3m",
+			"task_event_retention": "24h",
+			"terminal_task_retention": "48h",
+			"cleanup_batch_size": 50,
+			"wal_checkpoint_interval": "1m",
+			"integrity_check": "FULL",
+			"archive_dir": "~/fleet-archive"
+		}
+	}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Storage.CleanupInterval.Std() != 2*time.Minute ||
+		cfg.Storage.IdempotencySweepInterval.Std() != 3*time.Minute ||
+		cfg.Storage.TaskEventRetention.Std() != 24*time.Hour ||
+		cfg.Storage.TerminalTaskRetention.Std() != 48*time.Hour ||
+		cfg.Storage.CleanupBatchSize != 50 ||
+		cfg.Storage.WALCheckpointInterval.Std() != time.Minute ||
+		cfg.Storage.IntegrityCheck != "full" {
+		t.Fatalf("storage config = %+v", cfg.Storage)
+	}
+	if filepath.Base(cfg.Storage.ArchiveDir) != "fleet-archive" || !filepath.IsAbs(cfg.Storage.ArchiveDir) {
+		t.Fatalf("archive_dir not expanded: %q", cfg.Storage.ArchiveDir)
+	}
+	if got := cfg.EffectiveArchiveDir(); got != cfg.Storage.ArchiveDir {
+		t.Fatalf("EffectiveArchiveDir = %q, want %q", got, cfg.Storage.ArchiveDir)
+	}
+	if got, want := Default().EffectiveArchiveDir(), filepath.Join(Default().DataDir, "archive"); got != want {
+		t.Fatalf("default EffectiveArchiveDir = %q, want %q", got, want)
+	}
+
+	base := `"coordinator_id":"fleet-test","listen":"127.0.0.1:7421","data_dir":"` + t.TempDir() + `"`
+	bad := map[string]string{
+		"zero cleanup":        `{` + base + `,"storage":{"cleanup_interval":"0s"}}`,
+		"zero idem sweep":     `{` + base + `,"storage":{"idempotency_sweep_interval":"0s"}}`,
+		"zero event retain":   `{` + base + `,"storage":{"task_event_retention":"0s"}}`,
+		"zero task retain":    `{` + base + `,"storage":{"terminal_task_retention":"-1h"}}`,
+		"zero batch":          `{` + base + `,"storage":{"cleanup_batch_size":0}}`,
+		"batch over 1000":     `{` + base + `,"storage":{"cleanup_batch_size":1001}}`,
+		"zero wal checkpoint": `{` + base + `,"storage":{"wal_checkpoint_interval":"0s"}}`,
+		"bad integrity":       `{` + base + `,"storage":{"integrity_check":"maybe"}}`,
+	}
+	for name, body := range bad {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, body)); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
 	}
 }

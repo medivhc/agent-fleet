@@ -111,3 +111,14 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
   `issuer_max_running`；同一原因只追加一次 `task.queued`（payload 含
   `reason`），claim 成功清空原因，容量释放 `Wake()` 唤醒。
 - 实现与测试见 [`27-backpressure-fairness-priority.md`](27-backpressure-fairness-priority.md)。
+
+## 9. W-28 补记：事件与终态任务保留/归档
+
+- `task_events` 默认保留 90 天，由维护循环按 `created_at` 分批（≤1000）删除；
+  概要 SSE 回放遇到已清理事件时沿用既有 `X-Fleet-Replay-Truncated` 语义。
+- `succeeded/failed/cancelled` 任务默认保留 180 天，先将其 `task_attempts`/
+  `task_events`/`session_migrations`/`artifacts` 一起写成一行任务的 JSONL 归档，
+  再删除 task 触发级联；非终态任务（含 `awaiting_human`）与仍有非终态直接子任务
+  的父任务不删除；`audit_events` 不自动删除。
+- 实现与测试见
+  [`28-storage-retention-backup.md`](28-storage-retention-backup.md)。

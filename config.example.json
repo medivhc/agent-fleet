@@ -37,6 +37,16 @@
     "backoff": "5s",
     "max_failures": 3
   },
+  "storage": {
+    "cleanup_interval": "10m",
+    "idempotency_sweep_interval": "10m",
+    "task_event_retention": "2160h",
+    "terminal_task_retention": "4320h",
+    "cleanup_batch_size": 1000,
+    "wal_checkpoint_interval": "5m",
+    "integrity_check": "quick",
+    "archive_dir": ""
+  },
   "platoon": {
     "endpoint": "",
     "token_file": "~/.agent-fleet/tokens/platoon.token",
