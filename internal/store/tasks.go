@@ -398,11 +398,9 @@ func (d *DB) AppendTaskEvent(ctx context.Context, e domain.TaskEvent) (int64, er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var seq int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?`, string(e.TaskID),
-	).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("store.AppendTaskEvent %s: next seq: %w", e.TaskID, err)
+	seq, err := nextTaskEventSeqTx(ctx, tx, e.TaskID)
+	if err != nil {
+		return 0, fmt.Errorf("store.AppendTaskEvent %s: %w", e.TaskID, err)
 	}
 	if e.Seq != 0 {
 		seq = e.Seq
@@ -462,6 +460,20 @@ FROM task_events WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
 		return nil, 0, fmt.Errorf("store.ListTaskEvents %s: %w", id, err)
 	}
 	return out, last, nil
+}
+
+// TaskEventPrunedThroughSeq returns the highest seq ever removed by retention
+// for the task (0 when nothing has been pruned). A replay cursor below this
+// value has lost events, which lets the SSE endpoint set
+// X-Fleet-Replay-Truncated (§12.5, W-34).
+func (d *DB) TaskEventPrunedThroughSeq(ctx context.Context, id domain.TaskID) (int64, error) {
+	var seq int64
+	if err := d.read.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT pruned_through_seq FROM task_event_state WHERE task_id = ?), 0)`,
+		string(id)).Scan(&seq); err != nil {
+		return 0, fmt.Errorf("store.TaskEventPrunedThroughSeq %s: %w", id, err)
+	}
+	return seq, nil
 }
 
 // PutIdempotency stores the first response for (scope, key); replays are

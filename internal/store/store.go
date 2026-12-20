@@ -49,6 +49,7 @@ type Store interface {
 	ListArtifactsPage(ctx context.Context, taskID domain.TaskID, after string, limit int) (ArtifactPage, error)
 	AppendTaskEvent(ctx context.Context, e domain.TaskEvent) (int64, error)
 	ListTaskEvents(ctx context.Context, id domain.TaskID, after int64, limit int) ([]domain.TaskEvent, int64, error)
+	TaskEventPrunedThroughSeq(ctx context.Context, id domain.TaskID) (int64, error)
 	PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord) error
 	GetIdempotency(ctx context.Context, scope, key string) (domain.IdempotencyRecord, error)
 	CreateMigration(ctx context.Context, m domain.Migration) error

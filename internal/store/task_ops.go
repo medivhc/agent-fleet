@@ -244,14 +244,34 @@ func postOrder(ctx context.Context, tx *sql.Tx, id domain.TaskID) ([]domain.Task
 	return append(out, id), nil
 }
 
+// nextTaskEventSeqTx returns the next per-task seq inside an existing write
+// transaction. It considers both remaining rows and the retention watermark so
+// that pruning a task's entire history never restarts seq at 1 (W-34).
+func nextTaskEventSeqTx(ctx context.Context, tx *sql.Tx, taskID domain.TaskID) (int64, error) {
+	var maxExisting, pruned int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?`, string(taskID),
+	).Scan(&maxExisting); err != nil {
+		return 0, fmt.Errorf("store: next event seq %s: %w", taskID, err)
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE((SELECT pruned_through_seq FROM task_event_state WHERE task_id = ?), 0)`,
+		string(taskID),
+	).Scan(&pruned); err != nil {
+		return 0, fmt.Errorf("store: event watermark %s: %w", taskID, err)
+	}
+	if pruned > maxExisting {
+		maxExisting = pruned
+	}
+	return maxExisting + 1, nil
+}
+
 // insertEventTx assigns the next per-task sequence inside an existing
 // transaction so state changes and their event commit atomically.
 func insertEventTx(ctx context.Context, tx *sql.Tx, taskID domain.TaskID, attemptID *domain.AttemptID, typ string, payload []byte, at time.Time) (int64, error) {
-	var seq int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?`, string(taskID),
-	).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("store.insertEventTx %s: next seq: %w", taskID, err)
+	seq, err := nextTaskEventSeqTx(ctx, tx, taskID)
+	if err != nil {
+		return 0, fmt.Errorf("store.insertEventTx %s: %w", taskID, err)
 	}
 	if len(payload) == 0 {
 		payload = []byte("{}")

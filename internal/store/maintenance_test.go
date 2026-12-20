@@ -136,6 +136,94 @@ func TestPruneTaskEventsAndIdempotencyKeys(t *testing.T) {
 	}
 }
 
+func TestTaskEventPrunedThroughSeqAndSequenceContinuity(t *testing.T) {
+	ctx := context.Background()
+	db := openTemp(t)
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := time.UnixMilli(1_700_000_000_000).UTC()
+	if _, _, err := db.CreateTask(ctx, sampleTask("tsk_floor", base), domain.IdempotencyRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.CreateTask(ctx, sampleTask("tsk_other", base.Add(time.Hour)), domain.IdempotencyRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, at := range []time.Time{base.Add(time.Minute), base.Add(2 * time.Minute)} {
+		if _, err := db.AppendTaskEvent(ctx, domain.TaskEvent{
+			TaskID: "tsk_floor", Type: domain.EventTaskProgress,
+			Payload: json.RawMessage(`{"n":` + string(rune('1'+i)) + `}`), CreatedAt: at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seq, err := db.TaskEventPrunedThroughSeq(ctx, "tsk_floor"); err != nil || seq != 0 {
+		t.Fatalf("fresh watermark = %d, %v; want 0", seq, err)
+	}
+
+	// Prune only the task.created event (seq 1).
+	if n, err := db.PruneTaskEvents(ctx, base.Add(30*time.Second), 1); err != nil || n != 1 {
+		t.Fatalf("first prune = %d, %v; want 1", n, err)
+	}
+	if seq, err := db.TaskEventPrunedThroughSeq(ctx, "tsk_floor"); err != nil || seq != 1 {
+		t.Fatalf("watermark after seq1 prune = %d, %v; want 1", seq, err)
+	}
+	events, _, err := db.ListTaskEvents(ctx, "tsk_floor", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Seq != 2 || events[1].Seq != 3 {
+		t.Fatalf("remaining events after first prune = %+v", events)
+	}
+	seq, err := db.AppendTaskEvent(ctx, domain.TaskEvent{
+		TaskID: "tsk_floor", Type: domain.EventTaskProgress, CreatedAt: base.Add(3 * time.Minute),
+	})
+	if err != nil || seq != 4 {
+		t.Fatalf("append after partial prune = %d, %v; want 4", seq, err)
+	}
+
+	// Prune the whole remaining history; the next seq must still advance past
+	// the watermark instead of restarting at 1.
+	if n, err := db.PruneTaskEvents(ctx, base.Add(10*time.Minute), 10); err != nil || n != 3 {
+		t.Fatalf("second prune = %d, %v; want 3", n, err)
+	}
+	if seq, err := db.TaskEventPrunedThroughSeq(ctx, "tsk_floor"); err != nil || seq != 4 {
+		t.Fatalf("watermark after full prune = %d, %v; want 4", seq, err)
+	}
+	events, _, err = db.ListTaskEvents(ctx, "tsk_floor", 0, 10)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("remaining events after full prune = %+v, %v", events, err)
+	}
+	seq, err = db.AppendTaskEvent(ctx, domain.TaskEvent{
+		TaskID: "tsk_floor", Type: domain.EventTaskProgress, CreatedAt: base.Add(11 * time.Minute),
+	})
+	if err != nil || seq != 5 {
+		t.Fatalf("append after full prune = %d, %v; want 5", seq, err)
+	}
+
+	// The other task's event was younger than the cutoffs and stays untouched.
+	if seq, err := db.TaskEventPrunedThroughSeq(ctx, "tsk_other"); err != nil || seq != 0 {
+		t.Fatalf("other watermark = %d, %v; want 0", seq, err)
+	}
+	otherEvents, _, err := db.ListTaskEvents(ctx, "tsk_other", 0, 10)
+	if err != nil || len(otherEvents) != 1 || otherEvents[0].Seq != 1 {
+		t.Fatalf("other events = %+v, %v", otherEvents, err)
+	}
+
+	// Deleting the task cascades its watermark row away.
+	if _, err := db.write.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, "tsk_floor"); err != nil {
+		t.Fatal(err)
+	}
+	var states int
+	if err := db.write.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM task_event_state WHERE task_id = ?`, "tsk_floor").Scan(&states); err != nil {
+		t.Fatal(err)
+	}
+	if states != 0 {
+		t.Fatalf("task_event_state rows after task delete = %d, want 0", states)
+	}
+}
+
 func TestArchiveAndDeleteTerminalTasks(t *testing.T) {
 	ctx := context.Background()
 	db := openTemp(t)

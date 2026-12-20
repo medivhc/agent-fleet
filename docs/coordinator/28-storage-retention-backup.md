@@ -149,3 +149,13 @@ W-27 之前仓库没有上述维护循环、完整性检查或备份命令。
   人工归档）；`awaiting_human` 视为需人工介入，不自动归档删除。
 - 物理迁移（workspace/runtime session export/import）与真机 Termux 回归仍按
   README 后续工作项推进。
+
+## 6. W-34 补记：事件清理水位
+
+- W-34 为 `PruneTaskEvents` 增加同事务水位更新：迁移 `0008` 的
+  `task_event_state.pruned_through_seq` 记录每任务曾删除的最大事件 seq（任务
+  删除级联清理）。这使 SSE 端点能在 `pruned_through_seq > after` 时返回
+  `X-Fleet-Replay-Truncated: true`（§12.5 契约补齐），并让事件 seq 在全部事件被
+  清理后仍继续递增。
+- 清理触发条件、保留期、批大小上限与归档语义未改变；详见
+  [`35-sse-replay-truncation.md`](35-sse-replay-truncation.md)。

@@ -133,3 +133,17 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
 - 归一化结果写入 `tasks.inputs_json` 并通过 `taskView.Inputs` 在详情/列表返回；
   dispatcher 的 turn input 在首次派发和重试 attempt 中都会带上这些 URI。
 - 实现与测试见 [`34-task-inputs.md`](34-task-inputs.md)。
+
+## 11. W-34 补记：SSE 回放截断头与清理后的 seq 连续性
+
+- 迁移 `0008` 新增 `task_event_state(task_id PRIMARY KEY REFERENCES tasks ON DELETE
+  CASCADE, pruned_through_seq)`，记录该任务被保留策略删除过的最大事件 seq；
+  `store.PruneTaskEvents` 在同一事务里删除批次并推进水位，`store.TaskEventPrunedThroughSeq`
+  读取水位（从未清理为 0）。
+- 事件 seq 仍从 1 开始，`insertEventTx`/`AppendTaskEvent` 现有行最大值与清理水位
+  共同决定下一条 seq，任务事件全被清理后继续递增而不会重排回 1。
+- `GET /v1/tasks/{id}/events` 在 `pruned_through_seq > after` 时（`Last-Event-ID`
+  或查询参数 `after` 均可）返回响应头 `X-Fleet-Replay-Truncated: true`，客户端应
+  通过 `GET /v1/tasks/{id}` 重建状态；水位等于或小于 cursor 时不发该头，回放
+  保持完整。响应头只在开流时判定一次，`200` 状态码与 SSE 事件格式不变。
+- 实现与测试见 [`35-sse-replay-truncation.md`](35-sse-replay-truncation.md)。

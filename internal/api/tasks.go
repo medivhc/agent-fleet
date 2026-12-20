@@ -509,6 +509,14 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// §12.5: if retention already removed events after the requested cursor,
+	// tell the client to rebuild from GET /v1/tasks/{id} (W-34).
+	pruned, err := s.deps.Store.TaskEventPrunedThroughSeq(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
+		return
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "internal_error", "streaming unsupported", true)
@@ -518,6 +526,9 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	if pruned > after {
+		w.Header().Set("X-Fleet-Replay-Truncated", "true")
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 

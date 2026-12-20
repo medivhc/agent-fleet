@@ -231,6 +231,74 @@ func TestTaskEventsSSEReplaysAndCloses(t *testing.T) {
 	}
 }
 
+func TestTaskEventsSSEReplayTruncatedHeader(t *testing.T) {
+	srv, db := newTaskServer(t)
+	ctx := context.Background()
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+	cancel := doJSON(t, srv, http.MethodPost, "/v1/tasks/"+created.ID+"/cancel", "", nil)
+	if cancel.Code != http.StatusAccepted {
+		t.Fatalf("cancel status = %d body = %s", cancel.Code, cancel.Body.String())
+	}
+
+	// Nothing pruned yet: replay from the beginning is complete.
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID+"/events", "", map[string]string{
+		"Last-Event-ID": "0",
+	})
+	if got := rec.Header().Get("X-Fleet-Replay-Truncated"); got != "" {
+		t.Fatalf("truncated header before pruning = %q, want empty", got)
+	}
+	if !strings.Contains(rec.Body.String(), "id: 1") || !strings.Contains(rec.Body.String(), "id: 2") {
+		t.Fatalf("full replay missing events: %s", rec.Body.String())
+	}
+
+	// Retention removes both events; the next append must continue at seq 3,
+	// not restart at 1.
+	n, err := db.PruneTaskEvents(ctx, time.Now().Add(time.Hour), 100)
+	if err != nil || n != 2 {
+		t.Fatalf("PruneTaskEvents = %d, %v; want 2", n, err)
+	}
+	seq, err := db.AppendTaskEvent(ctx, domain.TaskEvent{
+		TaskID: domain.TaskID(created.ID), Type: domain.EventTaskProgress,
+		Payload: json.RawMessage(`{"late":true}`), CreatedAt: time.Now().UTC().Add(time.Hour),
+	})
+	if err != nil || seq != 3 {
+		t.Fatalf("AppendTaskEvent seq = %d, %v; want 3", seq, err)
+	}
+
+	// Cursor 0 lost events 1 and 2; cursor 1 lost event 2. Both get the
+	// truncation header and only the retained tail.
+	for _, cursor := range []string{"0", "1"} {
+		rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID+"/events", "", map[string]string{
+			"Last-Event-ID": cursor,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("cursor %s status = %d body = %s", cursor, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("X-Fleet-Replay-Truncated"); got != "true" {
+			t.Fatalf("cursor %s truncated header = %q, want true", cursor, got)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "id: 3") || strings.Contains(body, "id: 1") || strings.Contains(body, "id: 2") {
+			t.Fatalf("cursor %s replay body = %s", cursor, body)
+		}
+	}
+
+	// Cursor at the watermark has every event after it, so no truncation.
+	rec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID+"/events", "", map[string]string{
+		"Last-Event-ID": "2",
+	})
+	if got := rec.Header().Get("X-Fleet-Replay-Truncated"); got != "" {
+		t.Fatalf("cursor at watermark truncated header = %q, want empty", got)
+	}
+	if !strings.Contains(rec.Body.String(), "id: 3") {
+		t.Fatalf("tail replay missing event 3: %s", rec.Body.String())
+	}
+}
+
 func TestCreateTaskParentValidation(t *testing.T) {
 	srv, _ := newTaskServer(t)
 	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"child","parent_id":"tsk_missing"}`, nil)

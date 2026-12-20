@@ -136,21 +136,80 @@ func clampCleanupBatch(limit int) int {
 }
 
 // PruneTaskEvents deletes at most limit task_events rows older than cutoff
-// (§11.5: batches of <=1000, indexed by created_at). It returns rows deleted;
-// callers loop until it returns fewer than limit.
+// (§11.5: batches of <=1000, indexed by created_at) and advances the per-task
+// retention watermark in the same transaction so SSE replay can detect lost
+// events and next-seq stays monotonic (W-34). It returns rows deleted; callers
+// loop until it returns fewer than limit.
 func (d *DB) PruneTaskEvents(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
 	limit = clampCleanupBatch(limit)
-	res, err := d.write.ExecContext(ctx, `
-DELETE FROM task_events
-WHERE rowid IN (
-    SELECT rowid FROM task_events WHERE created_at < ? ORDER BY created_at ASC, rowid ASC LIMIT ?
-)`, millis(cutoff), limit)
+	tx, err := d.write.BeginTx(ctx, nil)
 	if err != nil {
+		return 0, fmt.Errorf("store: prune task_events: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT rowid, task_id, seq FROM task_events
+WHERE created_at < ? ORDER BY created_at ASC, rowid ASC LIMIT ?`, millis(cutoff), limit)
+	if err != nil {
+		return 0, fmt.Errorf("store: prune task_events: select: %w", err)
+	}
+	var (
+		rowids    []int64
+		maxByTask = make(map[string]int64)
+	)
+	for rows.Next() {
+		var (
+			rowid  int64
+			taskID string
+			seq    int64
+		)
+		if err := rows.Scan(&rowid, &taskID, &seq); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("store: prune task_events: scan: %w", err)
+		}
+		rowids = append(rowids, rowid)
+		if seq > maxByTask[taskID] {
+			maxByTask[taskID] = seq
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("store: prune task_events: close: %w", err)
+	}
+	if err := rows.Err(); err != nil {
 		return 0, fmt.Errorf("store: prune task_events: %w", err)
+	}
+	if len(rowids) == 0 {
+		return 0, nil
+	}
+
+	placeholders := make([]string, len(rowids))
+	args := make([]any, len(rowids))
+	for i, rowid := range rowids {
+		placeholders[i] = "?"
+		args[i] = rowid
+	}
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM task_events WHERE rowid IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return 0, fmt.Errorf("store: prune task_events: delete: %w", err)
+	}
+	for taskID, seq := range maxByTask {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO task_event_state (task_id, pruned_through_seq) VALUES (?, ?)
+ON CONFLICT(task_id) DO UPDATE SET
+    pruned_through_seq = MAX(pruned_through_seq, excluded.pruned_through_seq)`,
+			taskID, seq,
+		); err != nil {
+			return 0, fmt.Errorf("store: prune task_events: watermark %s: %w", taskID, err)
+		}
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("store: prune task_events: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: prune task_events: commit: %w", err)
 	}
 	return n, nil
 }

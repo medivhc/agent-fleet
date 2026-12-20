@@ -2041,6 +2041,16 @@ data: {"turn_id":"turn_..."}
 - 心跳注释行 `: keepalive` 每 15s；客户端忽略。
 - 任务终态后发送 `task.succeeded/failed/cancelled`，然后关闭流；客户端应主动断开。
 
+> **W-34 补记（回放截断水位落地）**：迁移 `0008` 新增
+> `task_event_state(task_id, pruned_through_seq)` 记录每任务被保留策略删除过的最大
+> 事件 seq（随任务级联删除）；`store.PruneTaskEvents` 在同一事务里删除批次并推进
+> 水位，`store.TaskEventPrunedThroughSeq` 读取水位。事件 seq 分配改为
+> `max(剩余 MAX(seq), 水位) + 1`，全部事件被清理后不会从 1 重排。
+> `GET /v1/tasks/{id}/events` 在 `pruned_through_seq > after`（`Last-Event-ID` 或
+> `after`）时于 `200` 响应前设置 `X-Fleet-Replay-Truncated: true`，客户端收到后
+> 用 `GET /v1/tasks/{id}` 重建；水位不超过 cursor 时不发该头。见
+> [`docs/coordinator/35-sse-replay-truncation.md`](coordinator/35-sse-replay-truncation.md)。
+
 ### 12.6 节点管理
 
 - `GET /v1/nodes` 返回节点状态、能力、running/queued/load/latency/failure；

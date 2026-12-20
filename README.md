@@ -186,3 +186,16 @@ W-33 任务输入引用 `inputs` 接线已完成：`domain.Task.Inputs`、`tasks
 `400 invalid_request`；合法引用持久化并在任务详情/列表返回，dispatcher 在首次
 派发和重试 turn input 中携带这些 URI。存储 schema 无需变更。实现说明见
 [`docs/coordinator/34-task-inputs.md`](docs/coordinator/34-task-inputs.md)。
+
+## W-34 补记
+
+W-34 SSE 事件回放截断水位已完成：新增迁移 `0008` 的
+`task_event_state(task_id, pruned_through_seq)` 记录每个任务被保留策略删除过的
+最大事件 seq（随任务级联删除）；`store.PruneTaskEvents` 在删除批次的事务内推进
+水位，新增 `store.TaskEventPrunedThroughSeq` 读取水位；`insertEventTx`/
+`AppendTaskEvent` 用 `max(剩余 MAX(seq), 水位) + 1` 分配 seq，全部历史事件被清理
+后序号仍保持单调而不回退到 1；`GET /v1/tasks/{id}/events` 在
+`pruned_through_seq > after`（`Last-Event-ID` 或 `after`）时、写出 `200` 之前设置
+`X-Fleet-Replay-Truncated: true`，客户端按 §12.5 用 `GET /v1/tasks/{id}` 重建。
+实现说明见
+[`docs/coordinator/35-sse-replay-truncation.md`](docs/coordinator/35-sse-replay-truncation.md)。
