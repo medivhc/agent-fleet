@@ -1371,6 +1371,11 @@ if task.result_format == "json":
 - W-30 起允许列表过滤后的引用与 attempt 终态在同一事务写入 `artifacts` 表
   （`(attempt_id, uri)` 唯一），并可用 `GET /v1/tasks/{id}/artifacts` 按任务枚举；
   `verified` 仍恒为 false，fleet 不抓取内容。
+- W-31 起允许列表收敛为唯一实现 `domain.SanitizeArtifacts`（results 与 platoon
+  适配器共用）：scheme 大小写不敏感，首尾/内部空白与控制字符、超长 URI（>2048）、
+  超长 `kind`（>32）、超限 metadata（>16 键或单值 >256B）整条丢弃而**不截断**，
+  空 `kind` 归一为 `file`，同 URI 去重，单 attempt 最多 64 条；全部被过滤时结果
+  为 `nil`。声明上限属于「记录什么」的约束，不是内容校验，`verified` 仍恒 false。
 
 ### 9.3 任务级结果与 usage
 
@@ -1761,6 +1766,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_task ON artifacts(task_id, created_at);
+-- W-30: 同一 attempt 的同一 URI 只允许一行（部分唯一索引，attempt_id 为 NULL 不参与）
+CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_attempt_uri
+    ON artifacts(attempt_id, uri) WHERE attempt_id IS NOT NULL;
+-- W-31: 分页列表 ORDER BY (created_at, id) 的覆盖索引
+CREATE INDEX IF NOT EXISTS idx_artifacts_task_page ON artifacts(task_id, created_at, id);
 
 CREATE TABLE IF NOT EXISTS coordinator_lease (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1869,6 +1879,10 @@ COMMIT;
 
 - 清理任务用单独的低频 goroutine；每批 ≤1000 行，避免长事务。
 - 不在清理时删除 `running/dispatching` 任务。
+- W-31 口径：`artifacts` 不单独清理。`task_id` 是 `ON DELETE CASCADE`（随任务
+  归档/删除），`attempt_id` 是 `ON DELETE SET NULL`（attempt 历史清理后引用保留为
+  任务级记录，审计不断档）。当前 schema 下不存在「`task_id` 指向已删除任务」的
+  孤儿行，因此 §5.6 的「孤儿 artifact」由级联删除承担，不加独立清理任务。
 
 ### 11.6 备份与损坏
 
@@ -1916,6 +1930,10 @@ COMMIT;
 | GET | `/v1/metrics` | Prometheus 文本（可选） |
 | GET | `/v1/audit/verify` | 校验控制面审计链（返回断点） |
 | GET | `/v1/audit/events` | 分页列出审计事件（W-16 运维扩展） |
+
+- W-31 起 `GET /v1/tasks/{id}/artifacts` 与其它列表端点同语义：`limit` 默认 50、
+  上限 200、`after` 为上一页最后一个 artifact id、响应带 `next_after`（空串表示
+  到底）；非法游标 `400 invalid_cursor`，非正整数 `limit` `400 invalid_request`。
 
 ### 12.3 `POST /v1/tasks`
 
@@ -2075,6 +2093,41 @@ histogram 输出累计有限桶、`le="+Inf"`（等于 `_count`）、`_count`/`_
   `platoon.Dispatcher`（独立 endpoint/token/default_to/timeout/poll），支持按能力池
   在多个 platoon 上游间路由，重启对账/取消仍按 `node_id` 落到对应上游。
 - 不把 fleet 的内部 attempt/节点细节暴露给 platoon；只映射 task state/result/error。
+
+### 12.9 `GET /v1/tasks/{id}/artifacts`（W-30/W-31）
+
+```http
+GET /v1/tasks/{id}/artifacts?limit=50&after=art_...
+```
+
+```json
+{
+  "task_id": "tsk_...",
+  "artifacts": [
+    {
+      "id": "art_...",
+      "task_id": "tsk_...",
+      "attempt_id": "att_...",
+      "kind": "file",
+      "uri": "file:///tmp/out.json",
+      "sha256": "abc",
+      "size": 11,
+      "verified": false,
+      "metadata": {"unverified": "true"},
+      "created_at": "2026-12-20T10:00:00Z"
+    }
+  ],
+  "next_after": "art_...",
+  "links": {"self": "...", "task": "...", "events": "..."}
+}
+```
+
+- 排序与游标均为 `(created_at, id)`：同毫秒写入的多条引用靠 id 打破平局，翻页
+  不重复不遗漏；`after` 必须是该任务的 artifact id（跨任务 id 同样非法）。
+- 只返回引用，不代理/下载内容；`verified` 恒 false。`attempt_id` 在 attempt 历史
+  被清理后为 `null`，引用仍保留。
+- 未知任务 `404 task_not_found`；store 未配置 `503 task_service_unavailable`；
+  非法游标 `400 invalid_cursor`；`limit` 非正整数 `400 invalid_request`。
 
 ---
 
@@ -2362,6 +2415,8 @@ internal/testutil/
 | W-13 会话迁移/续跑 | §10、§11.2 `session_migrations` | 逻辑迁移、handoff、恢复、人工 handoff API |
 | W-14 与 platoon 互通 | §8、§12.8 | platoon 适配器、状态映射、验收链复用、e2e |
 | W-15 e2e | §14.4、§14.5 | 多节点 e2e、故障注入、三平台 CI、`docs/PLATFORMS.md` |
+| W-30 结果 artifacts 持久化 | §9.2、§11.2、§12.2 | 声明引用落库、确定性 id、`(attempt_id,uri)` 唯一、只读查询端点 |
+| W-31 artifacts 分页与声明上限 | §9.2、§11.5、§12.1、§12.9 | 统一允许列表与条数/长度上限、`(created_at,id)` 游标分页、老库迁移去重、分页索引 |
 
 **实现顺序原则：**
 

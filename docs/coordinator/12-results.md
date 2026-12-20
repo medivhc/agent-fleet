@@ -148,3 +148,15 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
 - 新增只读端点 `GET /v1/tasks/{id}/artifacts` 按任务枚举引用；
   `verified` 恒为 false（只记录不抓取）。
 - 实现说明见 [`30-artifacts.md`](30-artifacts.md)。
+
+## 10. W-31 补记：artifact 列表分页与声明上限
+
+- §9.2 允许列表收敛为唯一实现 `domain.SanitizeArtifacts`，`results.ReportAttempt`
+  与 platoon 适配器共用：scheme 大小写不敏感，空白/控制字符、超长 URI（>2048）、
+  超长 `kind`（>32）、超限 metadata（>16 键或单值 >256B）整条丢弃而不截断，空
+  `kind` 归一为 `file`，同 URI 去重，单 attempt 最多 64 条，全部被过滤时结果为
+  `nil`（不写空数组）。
+- `GET /v1/tasks/{id}/artifacts` 改为 `(created_at, id)` 游标分页：`limit` 默认 50、
+  上限 200、`after` 为上一页最后一个 artifact id、响应带 `next_after`（空串表示
+  到底），非法游标 `400 invalid_cursor`。
+- 实现说明见 [`31-artifacts-pagination.md`](31-artifacts-pagination.md)。

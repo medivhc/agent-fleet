@@ -122,3 +122,88 @@ func TestListTaskArtifactsErrors(t *testing.T) {
 		t.Fatalf("unconfigured store status = %d", rec.Code)
 	}
 }
+
+func TestListTaskArtifactsPagination(t *testing.T) {
+	ctx := context.Background()
+	srv, db := newTaskServer(t)
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", taskBody, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	taskID := decode[taskCreatedResponse](t, rec).ID
+
+	if err := db.UpsertNode(ctx, domain.Node{
+		ID: "node-p", Status: domain.NodeHealthy, MaxConcurrent: 4, Weight: 1,
+	}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	for _, state := range []domain.TaskState{domain.TaskScheduled, domain.TaskDispatching, domain.TaskRunning} {
+		cur, err := db.GetTask(ctx, domain.TaskID(taskID))
+		if err != nil {
+			t.Fatalf("GetTask: %v", err)
+		}
+		if err := db.UpdateTask(ctx, cur.ID, cur.Version, func(tt *domain.Task) error {
+			tt.State = state
+			if state == domain.TaskDispatching {
+				tt.Attempts = 1
+				node := domain.NodeID("node-p")
+				tt.AssignedNode = &node
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("advance to %s: %v", state, err)
+		}
+	}
+	if err := db.CreateAttempt(ctx, domain.Attempt{
+		ID: "att_api_page", TaskID: domain.TaskID(taskID), Number: 1, NodeID: "node-p",
+		State: domain.AttemptRunning, IdempotencyKey: taskID + ":1",
+	}); err != nil {
+		t.Fatalf("CreateAttempt: %v", err)
+	}
+	report := `{"status":"succeeded","summary":"ok","artifacts":[
+		{"kind":"file","uri":"file:///tmp/page1"},
+		{"kind":"file","uri":"file:///tmp/page2"},
+		{"kind":"file","uri":"file:///tmp/page3"}]}`
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/att_api_page/result", report, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	type artifactPage struct {
+		TaskID    string         `json:"task_id"`
+		Artifacts []artifactView `json:"artifacts"`
+		NextAfter string         `json:"next_after"`
+	}
+	first := decode[artifactPage](t, doJSON(t, srv, http.MethodGet,
+		"/v1/tasks/"+taskID+"/artifacts?limit=2", "", nil))
+	if len(first.Artifacts) != 2 || first.NextAfter != first.Artifacts[1].ID {
+		t.Fatalf("first page = %+v", first)
+	}
+	second := decode[artifactPage](t, doJSON(t, srv, http.MethodGet,
+		"/v1/tasks/"+taskID+"/artifacts?limit=2&after="+first.NextAfter, "", nil))
+	if len(second.Artifacts) != 1 || second.NextAfter != "" {
+		t.Fatalf("second page = %+v", second)
+	}
+	if second.Artifacts[0].ID == first.Artifacts[0].ID || second.Artifacts[0].ID == first.Artifacts[1].ID {
+		t.Fatalf("pages overlap: first=%+v second=%+v", first.Artifacts, second.Artifacts)
+	}
+
+	// A cursor that is not one of this task's artifacts is a bad request, and
+	// a non-positive limit is rejected rather than silently defaulted.
+	bad := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+taskID+"/artifacts?after=art_missing", "", nil)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("bad cursor status = %d body = %s", bad.Code, bad.Body.String())
+	}
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(bad.Body.Bytes(), &errBody); err != nil || errBody.Error.Code != "invalid_cursor" {
+		t.Fatalf("bad cursor body = %s", bad.Body.String())
+	}
+	badLimit := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+taskID+"/artifacts?limit=0", "", nil)
+	if badLimit.Code != http.StatusBadRequest {
+		t.Fatalf("limit=0 status = %d body = %s", badLimit.Code, badLimit.Body.String())
+	}
+}

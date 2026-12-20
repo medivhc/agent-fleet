@@ -76,6 +76,37 @@ func waitForSubmittedGoal(t *testing.T, env *env, rt *testutil.FakeRuntime, coun
 	}
 }
 
+// waitForSubmittedSet blocks until the fake runtime has seen exactly want
+// submissions and returns them keyed by goal. Concurrent dispatch workers
+// submit in arbitrary order, so tests that only care about *which* tasks were
+// dispatched must compare sets instead of positions.
+func waitForSubmittedSet(t *testing.T, rt *testutil.FakeRuntime, want int, goals ...string) map[string]testutil.SubmittedTurn {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		subs := rt.SubmittedTurns()
+		if len(subs) >= want {
+			got := make(map[string]testutil.SubmittedTurn, len(subs))
+			for _, sub := range subs {
+				got[submitGoal(sub)] = sub
+			}
+			if len(got) != want {
+				t.Fatalf("submitted goals = %v, want %d distinct %v", submittedGoals(subs), want, goals)
+			}
+			for _, goal := range goals {
+				if _, ok := got[goal]; !ok {
+					t.Fatalf("submitted goals = %v, missing %q", submittedGoals(subs), goal)
+				}
+			}
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("submitted turns = %d, want %d for %v", len(subs), want, goals)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func submittedGoals(subs []testutil.SubmittedTurn) []string {
 	out := make([]string, len(subs))
 	for i, s := range subs {
@@ -136,10 +167,13 @@ func TestE2EIssuerFairnessCapAndDedupe(t *testing.T) {
 	}
 
 	// Alice's first task occupies her single slot; her second task is older
-	// than Bob's but must be skipped so Bob gets the second node slot.
-	a1 := waitForSubmittedGoal(t, env, rt, 1, "goal-a1")
-	b1 := waitForSubmittedGoal(t, env, rt, 2, "goal-b1")
-	_ = b1
+	// than Bob's but must be skipped so Bob gets the second node slot. The two
+	// survivors are claimed in one tick and their workers submit concurrently,
+	// so the *set* is the contract here, not which worker reaches the fake
+	// runtime first (asserting an order made this test flake on origin/main).
+	subs := waitForSubmittedSet(t, rt, 2, "goal-a1", "goal-b1")
+	a1 := subs["goal-a1"]
+	b1 := subs["goal-b1"]
 	testutil.Eventually(t, 3*time.Second, func() bool {
 		task, err := env.db.GetTask(context.Background(), "tsk_fair_a2")
 		return err == nil && task.State == domain.TaskQueued && task.StateReason == "issuer_max_running"
@@ -153,7 +187,7 @@ func TestE2EIssuerFairnessCapAndDedupe(t *testing.T) {
 	completeSubmitted(t, rt, a1, "a1")
 	a2 := waitForSubmittedGoal(t, env, rt, 3, "goal-a2")
 	completeSubmitted(t, rt, a2, "a2")
-	completeSubmitted(t, rt, rt.SubmittedTurns()[1], "b1")
+	completeSubmitted(t, rt, b1, "b1")
 	for _, id := range []string{"tsk_fair_a1", "tsk_fair_a2", "tsk_fair_b1"} {
 		env.waitTask(id, 3*time.Second, func(task domain.Task) bool {
 			return task.State == domain.TaskSucceeded

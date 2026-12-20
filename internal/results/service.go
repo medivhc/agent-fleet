@@ -110,7 +110,7 @@ func (s *Service) ReportAttempt(ctx context.Context, taskID domain.TaskID, rep R
 	now := s.deps.Clock.Now().UTC()
 	result := rep.Result
 	result.Usage = rep.Usage
-	result.Artifacts = sanitizeArtifacts(result.Artifacts)
+	result.Artifacts = domain.SanitizeArtifacts(result.Artifacts)
 	if result.FinishedAt.IsZero() {
 		result.FinishedAt = now
 	}
@@ -693,30 +693,6 @@ func errorCode(e *domain.TaskError) string {
 		return "attempt_failed"
 	}
 	return e.Code
-}
-
-// sanitizeArtifacts applies the §9.2 allow-list: only http(s)/file URIs are
-// recorded, and everything is marked unverified because fleet never fetches it.
-func sanitizeArtifacts(in []domain.ArtifactRef) []domain.ArtifactRef {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]domain.ArtifactRef, 0, len(in))
-	for _, a := range in {
-		if !strings.HasPrefix(a.URI, "http://") && !strings.HasPrefix(a.URI, "https://") &&
-			!strings.HasPrefix(a.URI, "file://") {
-			continue
-		}
-		if a.Metadata == nil {
-			a.Metadata = map[string]string{}
-		}
-		a.Metadata["unverified"] = "true"
-		out = append(out, a)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func mustJSON(v any) []byte {

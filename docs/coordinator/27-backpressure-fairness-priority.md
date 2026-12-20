@@ -84,7 +84,12 @@ W-26 之前调度器 `claimOne` 直接按 `created_at` 扫描 `queued` 列表，
   - `TestE2EPriorityAndAgingOrdering`：真实调度器下高优先级先派发，
     老化任务与较新同优先级任务按 created_at 排序；
   - `TestE2EIssuerFairnessCapAndDedupe`：单 issuer 达上限时较老任务让位给
-    其他 issuer，完成后恢复派发，`task.queued` 原因事件仅写一次；
+    其他 issuer，完成后恢复派发，`task.queued` 原因事件仅写一次。
+    W-31 修正：两个幸存任务在同一 tick 被 claim，worker 并发提交，**到达 fake
+    runtime 的顺序不确定**；测试原来按位置断言 `submitted[0]==a1`，在
+    `origin/main` 上 `-count=40` 可稳定复现 4 次假失败。现改为按 goal 取集合
+    （`waitForSubmittedSet`），仍断言 `a2` 被 `issuer_max_running` 拦下且
+    `SubmittedTurns()==2`，契约不变而不再依赖调度时序；
   - `TestE2ENoCapacityReasonDedupeAndWake`：节点满载时等待任务设置
     `no_capacity` 且事件去重，容量释放后自动唤醒并清空原因。
 

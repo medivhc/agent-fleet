@@ -3,6 +3,7 @@ package results_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -746,5 +747,82 @@ func TestReportAttemptPersistsDeclaredArtifacts(t *testing.T) {
 	}
 	if len(recs) != 2 {
 		t.Fatalf("duplicate report changed artifacts: %+v", recs)
+	}
+}
+
+func TestReportAttemptDropsAllDisallowedArtifacts(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewDB(t)
+	clock := testutil.NewFakeClock(time.Unix(1_700_000_100, 0).UTC())
+	svc := newService(t, db, clock, 0)
+	task := runningTask(t, db, "tsk_art_none", nil, "none", clock.Now())
+
+	// Every declared reference is off the allow-list, so the attempt still
+	// succeeds but nothing is persisted and the result carries no artifacts.
+	updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+		AttemptID: "att_tsk_art_none", State: domain.AttemptSucceeded,
+		Result: domain.TaskResult{
+			Summary: "done",
+			Artifacts: []domain.ArtifactRef{
+				{Kind: "evil", URI: "ftp://example.com/a"},
+				{Kind: "evil", URI: "javascript:alert(1)"},
+				{Kind: "file", URI: "file:///tmp/has space"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReportAttempt: %v", err)
+	}
+	if updated.State != domain.TaskSucceeded || updated.Result == nil {
+		t.Fatalf("task = %+v", updated)
+	}
+	if len(updated.Result.Artifacts) != 0 {
+		t.Fatalf("result artifacts = %+v, want none", updated.Result.Artifacts)
+	}
+	recs, err := db.ListArtifacts(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("persisted artifacts = %+v, want none", recs)
+	}
+}
+
+func TestReportAttemptCapsArtifactsPerAttempt(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewDB(t)
+	clock := testutil.NewFakeClock(time.Unix(1_700_000_200, 0).UTC())
+	svc := newService(t, db, clock, 0)
+	task := runningTask(t, db, "tsk_art_cap", nil, "none", clock.Now())
+
+	refs := make([]domain.ArtifactRef, 0, domain.MaxArtifactsPerAttempt+5)
+	for i := 0; i < domain.MaxArtifactsPerAttempt+5; i++ {
+		refs = append(refs, domain.ArtifactRef{
+			Kind: "file",
+			URI:  "file:///tmp/cap-" + strconv.Itoa(i),
+		})
+	}
+	if _, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+		AttemptID: "att_tsk_art_cap", State: domain.AttemptSucceeded,
+		Result: domain.TaskResult{Summary: "done", Artifacts: refs},
+	}); err != nil {
+		t.Fatalf("ReportAttempt: %v", err)
+	}
+	recs, err := db.ListArtifacts(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != domain.MaxArtifactsPerAttempt {
+		t.Fatalf("persisted = %d, want %d", len(recs), domain.MaxArtifactsPerAttempt)
+	}
+	seen := map[string]bool{}
+	for _, rec := range recs {
+		if seen[rec.URI] {
+			t.Fatalf("duplicate uri persisted: %s", rec.URI)
+		}
+		seen[rec.URI] = true
+		if rec.Metadata["unverified"] != "true" {
+			t.Fatalf("metadata = %+v", rec.Metadata)
+		}
 	}
 }

@@ -418,7 +418,7 @@ func (a *Adapter) translateTerminal(snap TaskSnapshot, mapping domain.PlatoonMap
 	if snap.Result != nil {
 		res.Summary = snap.Result.Summary
 		res.Output = append(json.RawMessage(nil), snap.Result.Output...)
-		res.Artifacts = sanitizeArtifacts(snap.Result.Artifacts)
+		res.Artifacts = domain.SanitizeArtifacts(snap.Result.Artifacts)
 		res.Usage = snap.Result.Usage
 		if snap.Result.FinishedAt != nil && !snap.Result.FinishedAt.IsZero() {
 			res.FinishedAt = snap.Result.FinishedAt.UTC()
@@ -472,31 +472,6 @@ func (a *Adapter) translateTerminal(snap TaskSnapshot, mapping domain.PlatoonMap
 		res.Status = domain.ResultFailed
 		return res, nil
 	}
-}
-
-// sanitizeArtifacts mirrors §9.2: only http(s)/file URIs are recorded and they
-// are always marked unverified because fleet never downloads or executes them.
-func sanitizeArtifacts(in []domain.ArtifactRef) []domain.ArtifactRef {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]domain.ArtifactRef, 0, len(in))
-	for _, a := range in {
-		if !strings.HasPrefix(a.URI, "http://") &&
-			!strings.HasPrefix(a.URI, "https://") &&
-			!strings.HasPrefix(a.URI, "file://") {
-			continue
-		}
-		if a.Metadata == nil {
-			a.Metadata = map[string]string{}
-		}
-		a.Metadata["unverified"] = "true"
-		out = append(out, a)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func (a *Adapter) nextDelay(delay time.Duration) time.Duration {

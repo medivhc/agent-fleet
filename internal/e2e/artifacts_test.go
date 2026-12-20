@@ -99,3 +99,60 @@ func TestE2EArtifactsPersistedAndServed(t *testing.T) {
 		t.Fatalf("file artifact view = %+v", file)
 	}
 }
+
+// TestE2EArtifactsPaginationOverHTTP covers the W-31 pagination contract on a
+// live control-plane server: two declared references, limit=1, and the
+// next_after cursor walks them without repeats or gaps.
+func TestE2EArtifactsPaginationOverHTTP(t *testing.T) {
+	rt := testutil.NewFakeRuntime(t)
+	env := newEnv(t, map[domain.NodeID]*testutil.FakeRuntime{"node-a": rt})
+
+	taskID := env.createTaskOK(taskBody("", 1, "5s", "json"), map[string]string{"X-Fleet-Issuer": "ci"})
+	sub := env.waitSubmitted(rt, 1, 3*time.Second)[0]
+	answer := "done\n```json\n{\"ok\":true,\"artifacts\":[" +
+		"{\"kind\":\"file\",\"uri\":\"file:///tmp/e2e/page-a\"}," +
+		"{\"kind\":\"url\",\"uri\":\"https://example.com/page-b\"}]}\n```"
+	if !rt.CompleteTurn(sub.SessionID, sub.Turn.ID, "completed", "stop", "", "", answer) {
+		t.Fatal("CompleteTurn failed")
+	}
+	env.waitTask(taskID, 3*time.Second, func(task domain.Task) bool {
+		return task.State == domain.TaskSucceeded
+	})
+
+	type page struct {
+		Artifacts []artifactView `json:"artifacts"`
+		NextAfter string         `json:"next_after"`
+	}
+	status, raw := env.do(http.MethodGet, "/v1/tasks/"+taskID+"/artifacts?limit=1", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("first page status = %d body = %s", status, raw)
+	}
+	var first page
+	if err := json.Unmarshal(raw, &first); err != nil {
+		t.Fatalf("decode first page %q: %v", raw, err)
+	}
+	if len(first.Artifacts) != 1 || first.NextAfter != first.Artifacts[0].ID {
+		t.Fatalf("first page = %+v", first)
+	}
+
+	status, raw = env.do(http.MethodGet,
+		"/v1/tasks/"+taskID+"/artifacts?limit=1&after="+first.NextAfter, "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("second page status = %d body = %s", status, raw)
+	}
+	var second page
+	if err := json.Unmarshal(raw, &second); err != nil {
+		t.Fatalf("decode second page %q: %v", raw, err)
+	}
+	if len(second.Artifacts) != 1 || second.NextAfter != "" {
+		t.Fatalf("second page = %+v", second)
+	}
+	if second.Artifacts[0].ID == first.Artifacts[0].ID {
+		t.Fatalf("pages repeated row %s", first.Artifacts[0].ID)
+	}
+
+	status, raw = env.do(http.MethodGet, "/v1/tasks/"+taskID+"/artifacts?after=art_bogus", "", nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("bogus cursor status = %d body = %s", status, raw)
+	}
+}

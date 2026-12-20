@@ -129,3 +129,20 @@ GET /v1/tasks/{id}/artifacts
   results → store → API 全链路，最终 JSON 声明的引用可在 `GET .../artifacts`
   读回且与 store 行一致。
 - `internal/store/migrate_test.go`：迁移计数随 `0006` 更新为 6。
+
+## 5. W-31 补记：列表分页与声明上限（覆盖本文 §2.3 的整份返回）
+
+本文 §2.3 描述的 `GET /v1/tasks/{id}/artifacts` 是**一次返回整份列表**的早期形态，
+且 §2.1 的 `PutArtifacts` 没有条数/长度上限。W-31 已改为：
+
+- 端点按 `(created_at, id)` 游标分页（`limit` 默认 50/上限 200、`after`/`next_after`、
+  非法游标 `400 invalid_cursor`），响应因此多一个**总是出现**的 `next_after` 字段；
+- §9.2 过滤收敛为 `domain.SanitizeArtifacts`（大小写不敏感 scheme、空白/控制字符与
+  超长 URI/`kind`/metadata 整条丢弃而不截断、空 `kind` 归一 `file`、同 URI 去重、
+  单 attempt 最多 64 条），`store` 层对非允许列表/超长 URI/超条数批次同样直接报错；
+- 迁移 `0006` 先按 `(created_at, id)` 保留最早行去重再建唯一索引（带历史重复行的
+  老库可升级），并新增迁移 `0007` 的分页覆盖索引 `idx_artifacts_task_page`；
+- `artifacts` 不单独清理：`task_id` 级联删除，`attempt_id` SET NULL 后引用保留为
+  任务级记录。
+
+细节与测试清单见 [`31-artifacts-pagination.md`](31-artifacts-pagination.md)。

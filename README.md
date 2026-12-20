@@ -146,3 +146,16 @@ task_id)` 排序、summary 截断 1 KiB、直接子任务上限 200 条，完整
 调用 `scheduler.Cancel`（取消 runtime session、写事件、审计、指标），请求体严格
 解码、取消失败返回 `500 cancel_running_failed`。实现说明见
 [`docs/coordinator/32-control-plane-read-surface.md`](docs/coordinator/32-control-plane-read-surface.md)。
+
+W-31 artifact 列表分页与声明上限已完成：W-30 的 `GET /v1/tasks/{id}/artifacts`
+一次返回整份列表、声明没有条数与长度上限、§9.2 允许列表在 results 与 platoon
+适配器各有一份复制实现，且迁移 `0006` 直接建唯一索引会让带历史重复行的老库升级
+失败。现在 §9.2 过滤收敛为 `domain.SanitizeArtifacts`（scheme 大小写不敏感、空白
+与控制字符/超长 URI 与 `kind`/超限 metadata 整条丢弃而不截断、空 `kind` 归一
+`file`、同 URI 去重、单 attempt 最多 64 条），`store.ListArtifactsPage` 提供
+`(created_at, id)` 游标分页，端点支持 `limit`（默认 50/上限 200）/`after`/
+`next_after` 并对非法游标返回 `400 invalid_cursor`；迁移 `0006` 改为先按
+`(created_at, id)` 保留最早行去重再建唯一索引，新增迁移 `0007` 分页覆盖索引
+`idx_artifacts_task_page`；`artifacts` 不单独清理（`task_id` 级联删除、
+`attempt_id` SET NULL 后引用保留）。实现说明见
+[`docs/coordinator/31-artifacts-pagination.md`](docs/coordinator/31-artifacts-pagination.md)。

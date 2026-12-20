@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/medivhc/agent-fleet/internal/domain"
@@ -46,7 +47,9 @@ func newArtifactViews(recs []store.ArtifactRecord) []artifactView {
 
 // handleListArtifacts returns the declared artifact references for a task
 // (§9.2). References are recorded when an attempt reports a terminal result;
-// fleet never fetches them, so Verified stays false.
+// fleet never fetches them, so Verified stays false. Listing is paginated like
+// every other collection (§12.1): limit defaults to 50, caps at 200, and
+// next_after carries the (created_at, id) cursor.
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeError(w, http.StatusServiceUnavailable, "task_service_unavailable",
@@ -62,14 +65,25 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
 		return
 	}
-	recs, err := s.deps.Store.ListArtifacts(r.Context(), taskID)
+	q := r.URL.Query()
+	limit, err := parseLimit(q.Get("limit"))
 	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
+		return
+	}
+	page, err := s.deps.Store.ListArtifactsPage(r.Context(), taskID, strings.TrimSpace(q.Get("after")), limit)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "after artifact not found", false)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"task_id":   string(taskID),
-		"artifacts": newArtifactViews(recs),
+		"task_id":    string(taskID),
+		"artifacts":  newArtifactViews(page.Records),
+		"next_after": page.NextAfter,
 		"links": map[string]string{
 			"self":   "/v1/tasks/" + string(taskID) + "/artifacts",
 			"task":   "/v1/tasks/" + string(taskID),
