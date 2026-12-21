@@ -145,3 +145,12 @@ hash = hex(SHA256(prev_hash || canonical))
 - 真机 Termux 回归；
 - 指标聚合已由 W-23 规范化为真正独立的 gauge 与累计 histogram（含 `+Inf` 桶、
   `# TYPE` 与标签转义），见 [`23-prometheus-metrics.md`](23-prometheus-metrics.md)。
+
+## 8. W-35 补记（启动校验与离线验证）
+
+W-16 只提供了主动调用 `GET /v1/audit/verify` 时的验链能力；W-35 按 §13.2
+“启动时校验链”补齐：`coord` 启动时在迁移/WAL checkpoint 后、获取租约前全链
+校验，断链或校验失败拒绝启动（错误含 DB 路径、断点 seq 与原因，不含 detail）；
+新增 `agent-fleet audit --config ...` 离线验链子命令；新增 gauge
+`fleet_audit_chain_ok` 并在启动校验与 `/v1/audit/verify` 调用时刷新。详见
+[`36-audit-startup-verification.md`](36-audit-startup-verification.md)。

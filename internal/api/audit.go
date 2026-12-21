@@ -35,6 +35,15 @@ func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), true)
 		return
 	}
+	// Publish the chain state for Prometheus alerting (§13.3 "audit chain
+	// broken"); startup verification also seeds the gauge once at boot.
+	if s.deps.Metrics != nil {
+		ok := 0.0
+		if res.OK {
+			ok = 1.0
+		}
+		s.deps.Metrics.Gauge("fleet_audit_chain_ok", ok, nil)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         res.OK,
 		"events":     res.Events,

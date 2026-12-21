@@ -64,6 +64,8 @@ func run(args []string) int {
 		err = runMigrate(args[1:])
 	case "backup":
 		err = runBackup(args[1:])
+	case "audit":
+		err = runAudit(args[1:])
 	case "version":
 		fmt.Printf("agent-fleet %s (commit %s, built %s)\n", version, commit, buildDate)
 		return 0
@@ -86,12 +88,13 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `usage: agent-fleet <coord|doctor|migrate|backup|version> [flags]
+	fmt.Fprint(os.Stderr, `usage: agent-fleet <coord|doctor|migrate|backup|audit|version> [flags]
 
   coord    start the coordinator (health/version + node management)
   doctor   validate configuration and probe configured nodes
   migrate  apply embedded SQLite migrations and exit
   backup   create an online SQLite backup with VACUUM INTO (--out required)
+  audit    verify the control-plane audit hash chain and exit
   version  print version/commit/build date
 `)
 }
@@ -155,6 +158,13 @@ func runCoord(args []string) error {
 	} else if res.Busy != 0 {
 		log.Warn("startup wal checkpoint busy", "log_frames", res.LogFrames, "checkpointed", res.Checkpointed)
 	}
+	// §13.2 requires the audit hash chain to be verified at startup. Refuse to
+	// serve or append to a broken chain so tampering is detected before the
+	// coordinator accepts any new control-plane action.
+	auditRec := audit.New(db, clock.System{})
+	if err := verifyAuditChainAtStartup(context.Background(), auditRec, metrics, log, dbPath); err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -208,7 +218,6 @@ func runCoord(args []string) error {
 	// sweep, then start the HTTP server and the periodic prober.
 	specs := nodeSpecs(cfg)
 	rtFactory := buildRuntimeFactory(cfg, log)
-	auditRec := audit.New(db, clock.System{})
 	reg := registry.New(registry.Deps{
 		Store:     db,
 		Discovery: discovery.NewStatic(specs),
@@ -507,6 +516,62 @@ func runDoctor(args []string) error {
 		return fmt.Errorf("doctor: %d node(s) failed", failures)
 	}
 	fmt.Println("doctor: ok")
+	return nil
+}
+
+// verifyAuditChainAtStartup walks the control-plane audit hash chain once
+// before the coordinator takes ownership. A broken chain is fatal (errors name
+// the database path and first broken sequence without printing event details);
+// a store read failure is equally fatal. On success the audit-chain gauge is
+// published for Prometheus and the event count/head hash are logged.
+func verifyAuditChainAtStartup(ctx context.Context, rec audit.Recorder, metrics obs.Metrics, log *slog.Logger, dbPath string) error {
+	res, err := rec.Verify(ctx)
+	if err != nil {
+		return fmt.Errorf("coord: verify audit chain in %s: %w", dbPath, err)
+	}
+	if !res.OK {
+		return fmt.Errorf("coord: audit chain broken in %s at seq %d: %s", dbPath, res.BrokenSeq, res.Reason)
+	}
+	if metrics != nil {
+		metrics.Gauge("fleet_audit_chain_ok", 1, nil)
+	}
+	if log != nil {
+		log.Info("audit chain verified", "events", res.Events, "head_hash", res.HeadHash)
+	}
+	return nil
+}
+
+// runAudit verifies the control-plane audit hash chain offline and exits
+// non-zero on the first break. It is the offline counterpart of coord's
+// fail-closed startup check and GET /v1/audit/verify.
+func runAudit(args []string) error {
+	fs, cfgPath := newFlagSet("audit")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	dbPath := filepath.Join(cfg.DataDir, "agent.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("audit: database %s: %w", dbPath, err)
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("audit: open database %s: %w", dbPath, err)
+	}
+	defer db.Close()
+	rec := audit.New(db, clock.System{})
+	res, err := rec.Verify(ctx)
+	if err != nil {
+		return fmt.Errorf("audit: verify chain in %s: %w", dbPath, err)
+	}
+	if !res.OK {
+		return fmt.Errorf("audit: chain broken in %s at seq %d: %s", dbPath, res.BrokenSeq, res.Reason)
+	}
+	fmt.Printf("audit: ok (events=%d head_hash=%s)\n", res.Events, res.HeadHash)
 	return nil
 }
 

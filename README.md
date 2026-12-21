@@ -199,3 +199,15 @@ W-34 SSE 事件回放截断水位已完成：新增迁移 `0008` 的
 `X-Fleet-Replay-Truncated: true`，客户端按 §12.5 用 `GET /v1/tasks/{id}` 重建。
 实现说明见
 [`docs/coordinator/35-sse-replay-truncation.md`](docs/coordinator/35-sse-replay-truncation.md)。
+
+## W-35 补记
+
+W-35 审计链启动校验与离线验证已完成（§3.3/§13.2/§13.3）：`coord` 在迁移与
+WAL checkpoint 之后、获取 `coordinator_lease` 之前全链校验 `audit_events`，
+链断裂或校验失败时 fail-closed 拒绝启动，错误给出数据库路径、首个断点 seq 与
+原因（不输出事件 detail），完整时发布 `fleet_audit_chain_ok 1` 并记录
+`audit chain verified` 日志（events/head_hash）；新增离线子命令
+`agent-fleet audit --config ...`（完整输出 `audit: ok (events=N head_hash=...)`，
+断链退出非零），`GET /v1/audit/verify` 每次校验同步刷新
+`fleet_audit_chain_ok`（ok=1/断链=0）。不新增迁移或配置项。实现说明见
+[`docs/coordinator/36-audit-startup-verification.md`](docs/coordinator/36-audit-startup-verification.md)。

@@ -2191,12 +2191,27 @@ GET /v1/tasks/{id}/artifacts?limit=50&after=art_...
 - 审计只记引用/摘要，不记消息正文；任务内容审计在 agent-runtime 侧。
 - 审计事件与 task event 分开：task event 用于 UI/SSE，audit 用于不可否认性。
 
+> **W-35 补记（启动校验与离线验证落地）**：`coord` 在迁移与 WAL checkpoint 之后、
+> 获取 `coordinator_lease` 之前调用 `audit.Recorder.Verify` 全链校验；校验失败或
+> 断链时 fail-closed 拒绝启动，错误包含数据库路径、首个断点 `seq` 与原因且不输出
+> 事件 `detail`；完整时发布 `fleet_audit_chain_ok 1` 并记录 `audit chain verified`
+> （`events`/`head_hash`）。新增离线子命令 `agent-fleet audit --config <path>`
+> （完整输出 `audit: ok (events=N head_hash=...)` 退出 0，断链输出断点退出非零），
+> 供协调者拒绝启动时定位问题或巡检使用。`GET /v1/audit/verify` 行为不变（断链仍
+> 返回 `200 ok=false`），并在每次校验后刷新 `fleet_audit_chain_ok`。见
+> [`docs/coordinator/36-audit-startup-verification.md`](coordinator/36-audit-startup-verification.md)。
+
 ### 13.3 指标与告警建议
 
 - 关键 SLI：任务成功率、P95 派发延迟、排队时长、节点心跳成功率、迁移成功率。
 - 告警：无 healthy 节点、队列持续增长、单节点失败率 >50%、协调者 lease 丢失、
   DB 写错误、审计链断。
 - 不在 MVP 内置告警；输出 Prometheus 文本供外部采集。
+
+> **W-35 补记（审计链状态指标）**：新增 gauge `fleet_audit_chain_ok`（1=链完整，
+> 0=断链）。`coord` 启动校验通过时置 1，`GET /v1/audit/verify` 每次校验按结果
+> 刷新（存储读取错误不刷新），外部采集可据此对 §13.3“审计链断”告警。见
+> [`docs/coordinator/36-audit-startup-verification.md`](coordinator/36-audit-startup-verification.md)。
 
 ### 13.4 tracekit（可选）
 
