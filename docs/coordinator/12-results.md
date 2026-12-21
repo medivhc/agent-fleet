@@ -160,3 +160,14 @@ delay = backoff(n) * (1 - jitter + jitter * rand[0,1))
   上限 200、`after` 为上一页最后一个 artifact id、响应带 `next_after`（空串表示
   到底），非法游标 `400 invalid_cursor`。
 - 实现说明见 [`31-artifacts-pagination.md`](31-artifacts-pagination.md)。
+
+
+## 11. W-36 补记：任务级 usage 读面与口径统一
+
+- `results.usageTotals` 的 `winning` 改为与 `aggregate.Aggregate` 相同口径（最后
+  succeeded attempt，否则最后一个 attempt），不再只认 succeeded；`finalizeFailed`/
+  `finalizeAwaiting`/`scheduleRetry` 同步写入 `UsageWinning`，终态任务满足
+  `UsageWinning == Result.Usage`。
+- `api.taskView` 新增始终输出的 `usage_total` 与 `usage_winning`，覆盖任务详情、
+  任务列表与结果回报响应中的 `task` 快照。
+- 实现说明见 [`37-task-usage-read-surface.md`](37-task-usage-read-surface.md)。

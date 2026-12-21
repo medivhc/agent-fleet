@@ -186,6 +186,10 @@ func TestReportFailureSchedulesRetryOnce(t *testing.T) {
 	if updated.LastError == nil || updated.LastError.Code != "provider_error" {
 		t.Fatalf("last error = %+v", updated.LastError)
 	}
+	if updated.UsageTotal.TotalTokens != 4 || updated.UsageWinning.TotalTokens != 4 {
+		t.Fatalf("usage total=%+v winning=%+v, want both 4 tokens",
+			updated.UsageTotal, updated.UsageWinning)
+	}
 
 	// A duplicate report must not schedule a second retry or move the version.
 	before := updated.Version
@@ -214,6 +218,127 @@ func TestReportFailureSchedulesRetryOnce(t *testing.T) {
 	if n, err := svc.PromoteDueRetries(ctx, 10); err != nil || n != 0 {
 		t.Fatalf("second promote n=%d err=%v", n, err)
 	}
+}
+
+func TestTaskUsageTotalsAndWinningAcrossAttempts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	u1 := domain.Usage{PromptTokens: 2, CompletionTokens: 3, TotalTokens: 5, CostUSD: 0.125}
+	u2 := domain.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10, CostUSD: 0.25}
+	wantTotal := domain.Usage{PromptTokens: 9, CompletionTokens: 6, TotalTokens: 15, CostUSD: 0.375}
+
+	// startAttempt2 advances a promoted retry_wait task to scheduled and inserts
+	// attempt 2 so the second report exercises the real multi-attempt path.
+	startAttempt2 := func(t *testing.T, db storeDB, clock *testutil.FakeClock, svc *results.Service, taskID domain.TaskID) {
+		t.Helper()
+		clock.Advance(10 * time.Second)
+		if n, err := svc.PromoteDueRetries(ctx, 10); err != nil || n != 1 {
+			t.Fatalf("PromoteDueRetries n=%d err=%v", n, err)
+		}
+		updateStoredTask(t, db, taskID, func(tt *domain.Task) {
+			tt.State = domain.TaskScheduled
+			tt.Attempts = 2
+			tt.AssignedNode = nodePtr("node-a")
+		})
+		if err := db.CreateAttempt(ctx, domain.Attempt{
+			ID: "att_second", TaskID: taskID, Number: 2, NodeID: "node-a",
+			State: domain.AttemptDispatching, IdempotencyKey: string(taskID) + ":2",
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("CreateAttempt 2: %v", err)
+		}
+	}
+
+	t.Run("success after failed retry", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_usage_ok", nil, "none", now)
+
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_usage_ok", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "provider_overloaded", Message: "busy", Retryable: true},
+			Usage: u1,
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt 1: %v", err)
+		}
+		if updated.State != domain.TaskRetryWait || updated.UsageTotal != u1 || updated.UsageWinning != u1 {
+			t.Fatalf("retry_wait usage total=%+v winning=%+v state=%s",
+				updated.UsageTotal, updated.UsageWinning, updated.State)
+		}
+
+		startAttempt2(t, db, clock, svc, task.ID)
+		updated, err = svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_second", State: domain.AttemptSucceeded,
+			Result: domain.TaskResult{Summary: "done", Output: []byte(`{"ok":true}`)},
+			Usage:  u2,
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt 2: %v", err)
+		}
+		if updated.State != domain.TaskSucceeded || updated.UsageTotal != wantTotal ||
+			updated.UsageWinning != u2 || updated.Result == nil || updated.Result.Usage != u2 {
+			t.Fatalf("succeeded usage total=%+v winning=%+v result=%+v state=%s",
+				updated.UsageTotal, updated.UsageWinning, updated.Result, updated.State)
+		}
+	})
+
+	t.Run("exhausted failures use last attempt as winning", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_usage_fail", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 2
+		})
+
+		if _, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_usage_fail", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "provider_overloaded", Message: "busy", Retryable: true},
+			Usage: u1,
+		}); err != nil {
+			t.Fatalf("ReportAttempt 1: %v", err)
+		}
+		startAttempt2(t, db, clock, svc, task.ID)
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_second", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "provider_overloaded", Message: "busy", Retryable: true},
+			Usage: u2,
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt 2: %v", err)
+		}
+		if updated.State != domain.TaskFailed || updated.UsageTotal != wantTotal ||
+			updated.UsageWinning != u2 || updated.Result == nil || updated.Result.Usage != u2 {
+			t.Fatalf("failed usage total=%+v winning=%+v result=%+v state=%s",
+				updated.UsageTotal, updated.UsageWinning, updated.Result, updated.State)
+		}
+	})
+
+	t.Run("awaiting human failure exposes winning usage", func(t *testing.T) {
+		db := testutil.NewDB(t)
+		clock := testutil.NewFakeClock(now)
+		svc := newService(t, db, clock, 0)
+		task := runningTask(t, db, "tsk_usage_human", nil, "none", now)
+		updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+			tt.MaxAttempts = 1
+			tt.Metadata = map[string]string{"on_exhausted": "human"}
+		})
+		updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+			AttemptID: "att_tsk_usage_human", State: domain.AttemptFailed,
+			Error: &domain.TaskError{Code: "provider_overloaded", Message: "busy", Retryable: true},
+			Usage: u1,
+		})
+		if err != nil {
+			t.Fatalf("ReportAttempt: %v", err)
+		}
+		if updated.State != domain.TaskAwaitingHuman || updated.UsageTotal != u1 ||
+			updated.UsageWinning != u1 || updated.Result == nil || updated.Result.Usage != u1 {
+			t.Fatalf("awaiting usage total=%+v winning=%+v result=%+v state=%s",
+				updated.UsageTotal, updated.UsageWinning, updated.Result, updated.State)
+		}
+	})
 }
 
 func TestReportFailureExhausted(t *testing.T) {

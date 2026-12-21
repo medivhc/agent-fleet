@@ -211,3 +211,14 @@ WAL checkpoint 之后、获取 `coordinator_lease` 之前全链校验 `audit_eve
 断链退出非零），`GET /v1/audit/verify` 每次校验同步刷新
 `fleet_audit_chain_ok`（ok=1/断链=0）。不新增迁移或配置项。实现说明见
 [`docs/coordinator/36-audit-startup-verification.md`](docs/coordinator/36-audit-startup-verification.md)。
+
+
+## W-36 补记
+
+W-36 任务级 usage 汇总口径与读面已完成（§9.3/§12.2/§12.4）：`GET /v1/tasks/{id}`、
+`GET /v1/tasks` 与结果回报响应中的 `task` 新增始终输出的 `usage_total`（所有
+attempt 求和，计费口径）与 `usage_winning`（结果口径）；`results.usageTotals` 的
+winning 选择改为与 `aggregate.Aggregate` 一致（最后 succeeded，否则最后 attempt），
+并在 `succeeded`/`failed`/`awaiting_human`/`retry_wait` 路径同时写入两个字段，
+终态任务满足 `usage_winning == result.usage`。不新增迁移/配置/路由。实现说明见
+[`docs/coordinator/37-task-usage-read-surface.md`](docs/coordinator/37-task-usage-read-surface.md)。

@@ -507,12 +507,13 @@ func (s *Service) finalizeFailed(ctx context.Context, t domain.Task, attempts []
 		}
 		t = upd
 	}
-	total, _ := usageTotals(attempts)
+	total, winning := usageTotals(attempts)
 	return s.step(ctx, t, domain.TaskFailed, domain.EventTaskFailed, mustJSON(map[string]any{
 		"task_id": string(t.ID), "code": errorCode(taskErr), "attempt": res.Attempt,
 	}), now, func(task *domain.Task) {
 		task.Result = &res
 		task.UsageTotal = total
+		task.UsageWinning = winning
 		task.LastError = taskErr
 		task.FinishedAt = &now
 		task.StateReason = errorCode(taskErr)
@@ -534,12 +535,13 @@ func (s *Service) finalizeAwaiting(ctx context.Context, t domain.Task, attempts 
 			return domain.Task{}, err
 		}
 	}
-	total, _ := usageTotals(attempts)
+	total, winning := usageTotals(attempts)
 	return s.step(ctx, upd, domain.TaskAwaitingHuman, domain.EventTaskAwaitingHuman, mustJSON(map[string]any{
 		"task_id": string(t.ID), "code": errorCode(taskErr),
 	}), now, func(task *domain.Task) {
 		task.Result = &res
 		task.UsageTotal = total
+		task.UsageWinning = winning
 		task.LastError = taskErr
 		task.StateReason = "awaiting human"
 		task.NextAttemptAt = nil
@@ -548,7 +550,7 @@ func (s *Service) finalizeAwaiting(ctx context.Context, t domain.Task, attempts 
 }
 
 func (s *Service) scheduleRetry(ctx context.Context, t domain.Task, attempts []domain.Attempt, taskErr *domain.TaskError, now time.Time, infraFailures int) (domain.Task, error) {
-	total, _ := usageTotals(attempts)
+	total, winning := usageTotals(attempts)
 	attemptsUsed := t.Attempts
 	if attemptsUsed < 1 {
 		attemptsUsed = len(attempts)
@@ -562,6 +564,7 @@ func (s *Service) scheduleRetry(ctx context.Context, t domain.Task, attempts []d
 	})
 	return s.step(ctx, t, domain.TaskRetryWait, domain.EventTaskRetry, payload, now, func(task *domain.Task) {
 		task.UsageTotal = total
+		task.UsageWinning = winning
 		task.LastError = taskErr
 		task.StateReason = "retry scheduled after " + errorCode(taskErr)
 		task.NextAttemptAt = &next
@@ -672,15 +675,32 @@ func findAttempt(attempts []domain.Attempt, id domain.AttemptID) *domain.Attempt
 	return nil
 }
 
+// usageTotals implements the §9.3 usage split: UsageTotal sums every attempt's
+// usage (billing view), while UsageWinning mirrors aggregate.Aggregate's
+// winning attempt (last succeeded attempt, or the last attempt when none
+// succeeded). Keeping the selection identical to Aggregate ensures
+// task.usage_winning always equals task.result.usage on terminal tasks.
 func usageTotals(attempts []domain.Attempt) (total, winning domain.Usage) {
-	for _, a := range attempts {
+	var last, lastSucceeded *domain.Attempt
+	for i := range attempts {
+		a := &attempts[i]
 		total.PromptTokens += a.Usage.PromptTokens
 		total.CompletionTokens += a.Usage.CompletionTokens
 		total.TotalTokens += a.Usage.TotalTokens
 		total.CostUSD += a.Usage.CostUSD
-		if a.State == domain.AttemptSucceeded {
-			winning = a.Usage
+		if last == nil || a.Number >= last.Number {
+			last = a
 		}
+		if a.State == domain.AttemptSucceeded && (lastSucceeded == nil || a.Number >= lastSucceeded.Number) {
+			lastSucceeded = a
+		}
+	}
+	chosen := last
+	if lastSucceeded != nil {
+		chosen = lastSucceeded
+	}
+	if chosen != nil {
+		winning = chosen.Usage
 	}
 	return total, winning
 }

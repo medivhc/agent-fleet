@@ -1409,6 +1409,14 @@ if task.result_format == "json":
 - `attempts` 历史保留每个 attempt 的状态、节点、错误、usage、session/turn 引用。
 - `TaskResult.Attempt` 记录 winning attempt 序号；`Runtime` 记录节点/session/turn。
 
+> **W-36 补记（任务 usage 读面与口径统一落地）**：`GET /v1/tasks/{id}`、
+> `GET /v1/tasks` 与结果回报响应的 `task` 现输出 `usage_total` 与
+> `usage_winning` 两个 usage 对象（始终存在，新任务为零值）；`results.usageTotals`
+> 与 `aggregate.Aggregate` 使用同一 winning 口径（最后 succeeded，否则最后
+> attempt），并在 `succeeded`/`failed`/`awaiting_human`/`retry_wait` 所有写入点
+> 同时落库，使终态任务满足 `usage_winning == result.usage`。不新增迁移/配置/路由。
+> 见 [`docs/coordinator/37-task-usage-read-surface.md`](coordinator/37-task-usage-read-surface.md)。
+
 ### 9.4 重试策略
 
 ```text
@@ -2016,6 +2024,10 @@ COMMIT;
 > 带子任务 error），直接子任务最多返回 200 条并置 `children_truncated=true`；完整列表
 > 仍走 `GET /v1/tasks?parent_id=<id>` 翻页。叶子任务不输出 `children` 键。见
 > [`docs/coordinator/32-control-plane-read-surface.md`](coordinator/32-control-plane-read-surface.md)。
+
+> **W-36 补记（任务 usage 字段落地）**：`GET /v1/tasks/{id}` 与 `GET /v1/tasks`
+> 的 task 对象新增 `usage_total`（所有 attempt 之和）与 `usage_winning`
+> （winning attempt），与 `result.usage` 及 `attempts[].usage` 并列返回。
 
 ### 12.5 SSE
 

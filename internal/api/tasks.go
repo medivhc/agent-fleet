@@ -73,6 +73,8 @@ type taskView struct {
 	RuntimeSessionID string                   `json:"runtime_session_id,omitempty"`
 	RuntimeTurnID    string                   `json:"runtime_turn_id,omitempty"`
 	Result           *domain.TaskResult       `json:"result,omitempty"`
+	UsageTotal       domain.Usage             `json:"usage_total"`
+	UsageWinning     domain.Usage             `json:"usage_winning"`
 	LastError        *domain.TaskError        `json:"last_error,omitempty"`
 	Deadline         *time.Time               `json:"deadline,omitempty"`
 	NextAttemptAt    *time.Time               `json:"next_attempt_at,omitempty"`
@@ -704,6 +706,8 @@ func newTaskView(t domain.Task) taskView {
 		RuntimeSessionID: t.RuntimeSessionID,
 		RuntimeTurnID:    t.RuntimeTurnID,
 		Result:           t.Result,
+		UsageTotal:       t.UsageTotal,
+		UsageWinning:     t.UsageWinning,
 		LastError:        t.LastError,
 		Deadline:         t.Deadline,
 		NextAttemptAt:    t.NextAttemptAt,

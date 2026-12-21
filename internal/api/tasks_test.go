@@ -400,6 +400,21 @@ func TestReportAttemptResult(t *testing.T) {
 	if reported.Task.Result == nil || reported.Task.Result.Usage.TotalTokens != 12 {
 		t.Fatalf("task result = %+v", reported.Task.Result)
 	}
+	if reported.Task.UsageTotal.TotalTokens != 12 || reported.Task.UsageWinning.TotalTokens != 12 {
+		t.Fatalf("reported usage total=%+v winning=%+v, want 12 tokens each",
+			reported.Task.UsageTotal, reported.Task.UsageWinning)
+	}
+	detailRec := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	detailView := decode[taskDetailResponse](t, detailRec).Task
+	if detailView.UsageTotal.TotalTokens != 12 || detailView.UsageWinning.TotalTokens != 12 {
+		t.Fatalf("detail usage total=%+v winning=%+v", detailView.UsageTotal, detailView.UsageWinning)
+	}
+	listRec := doJSON(t, srv, http.MethodGet, "/v1/tasks", "", nil)
+	listView := decode[listTasksResponse](t, listRec)
+	if len(listView.Tasks) != 1 || listView.Tasks[0].UsageTotal.TotalTokens != 12 ||
+		listView.Tasks[0].UsageWinning.TotalTokens != 12 {
+		t.Fatalf("list usage = %+v", listView.Tasks)
+	}
 
 	// A duplicate report is idempotent and must not schedule a retry.
 	before := reported.Task.Version
@@ -468,5 +483,58 @@ func TestCreateTaskInputsPersistedAndValidated(t *testing.T) {
 		if errBody := decode[errorBody](t, rec); errBody.Error.Code != "invalid_request" {
 			t.Fatalf("invalid inputs code = %q", errBody.Error.Code)
 		}
+	}
+}
+
+func TestTaskViewsExposeUsageTotals(t *testing.T) {
+	srv, db := newTaskServer(t)
+	ctx := context.Background()
+
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"usage read surface"}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+
+	// New tasks still serialize both usage objects (zero values) so clients
+	// can rely on the documented §9.3 keys before the first result arrives.
+	detailRec := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	var detailRaw map[string]any
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailRaw); err != nil {
+		t.Fatalf("decode raw detail: %v", err)
+	}
+	taskRaw, _ := detailRaw["task"].(map[string]any)
+	if _, ok := taskRaw["usage_total"]; !ok {
+		t.Fatalf("detail task missing usage_total: %s", detailRec.Body.String())
+	}
+	if _, ok := taskRaw["usage_winning"]; !ok {
+		t.Fatalf("detail task missing usage_winning: %s", detailRec.Body.String())
+	}
+
+	// Seed persisted totals through the store (values are produced by the
+	// results service, covered in internal/results) and verify both read
+	// endpoints expose the same task-level usage split (§9.3).
+	total := domain.Usage{PromptTokens: 9, CompletionTokens: 6, TotalTokens: 15, CostUSD: 0.375}
+	winning := domain.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10, CostUSD: 0.25}
+	cur, err := db.GetTask(ctx, domain.TaskID(created.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateTask(ctx, cur.ID, cur.Version, func(tt *domain.Task) error {
+		tt.UsageTotal = total
+		tt.UsageWinning = winning
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	detail := decode[taskDetailResponse](t, doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)).Task
+	if detail.UsageTotal != total || detail.UsageWinning != winning {
+		t.Fatalf("detail usage total=%+v winning=%+v, want %+v / %+v",
+			detail.UsageTotal, detail.UsageWinning, total, winning)
+	}
+	list := decode[listTasksResponse](t, doJSON(t, srv, http.MethodGet, "/v1/tasks", "", nil))
+	if len(list.Tasks) != 1 || list.Tasks[0].UsageTotal != total || list.Tasks[0].UsageWinning != winning {
+		t.Fatalf("list usage = %+v", list.Tasks)
 	}
 }
