@@ -1133,6 +1133,15 @@ type RouteDecision struct {
 5. 版本兼容：节点 `version` 满足任务 `min_runtime_version`（可选，默认空）。
 6. 迁移避让：如果 `task` 刚从 `node X` 迁移失败，本轮优先排除 X（除非无候选）。
 
+> **W-38 补记（`min_runtime_version` 落地）**：任务新增可选 `min_runtime_version`
+> （迁移 `0009` 添加 `tasks.min_runtime_version`，默认空），`POST /v1/tasks` 以
+> `[v]major[.minor[.patch]]` 校验并规范化为 `major.minor.patch`；`routing.Route`
+> 按数值核心比较节点 `version`（忽略 `v`/`name/` 前缀与 `-`/`+` 后缀；空下限
+> 不约束），不满足的节点被硬过滤，无候选返回 `ErrNoCandidate`（任务保持
+> `queued`/`no_capacity`）；handoff 的 `Plan`/`Execute` 同步校验目标版本并映射
+> `409 version_mismatch`。见
+> [`docs/coordinator/38-task-min-runtime-version.md`](coordinator/38-task-min-runtime-version.md)。
+
 ### 7.3 打分
 
 ```text
@@ -2004,6 +2013,12 @@ COMMIT;
 - 幂等键不同 body：`409 idempotency_conflict`。
 - 队列满：`503 queue_full`，`retryable=true`。
 - `issuer` 由认证上下文决定；body 里的 `metadata.issuer` 不生效。
+
+> **W-38 补记（`min_runtime_version` 创建与读面落地）**：`POST /v1/tasks` 接受可选
+> `min_runtime_version`（`[v]major[.minor[.patch]]`，非法 `400 invalid_request`），
+> 规范化后写入 `tasks.min_runtime_version`；`taskView` 在设置时返回该字段，
+> 未设置时省略。handoff 目标版本不满足任务下限时返回 `409 version_mismatch`。
+> 见 [`docs/coordinator/38-task-min-runtime-version.md`](coordinator/38-task-min-runtime-version.md)。
 
 > **W-33 补记（任务输入 `inputs` 落地）**：`POST /v1/tasks` 现接受可选
 > `inputs: []ArtifactRef`（§4.4/§8.3），通过 `domain.NormalizeInputArtifacts`

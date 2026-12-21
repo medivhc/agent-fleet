@@ -185,6 +185,8 @@ func writeMigrationError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "target_unhealthy", err.Error(), false)
 	case errors.Is(err, migration.ErrCapabilityMismatch):
 		writeError(w, http.StatusConflict, "capability_mismatch", err.Error(), false)
+	case errors.Is(err, migration.ErrVersionMismatch):
+		writeError(w, http.StatusConflict, "version_mismatch", err.Error(), false)
 	case errors.Is(err, migration.ErrMigrationDisabled):
 		writeError(w, http.StatusConflict, "migration_disabled", err.Error(), false)
 	case errors.Is(err, migration.ErrNoAttempt):

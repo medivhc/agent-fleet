@@ -222,3 +222,17 @@ winning 选择改为与 `aggregate.Aggregate` 一致（最后 succeeded，否则
 并在 `succeeded`/`failed`/`awaiting_human`/`retry_wait` 路径同时写入两个字段，
 终态任务满足 `usage_winning == result.usage`。不新增迁移/配置/路由。实现说明见
 [`docs/coordinator/37-task-usage-read-surface.md`](docs/coordinator/37-task-usage-read-surface.md)。
+
+
+## W-38 补记
+
+W-38 任务级 `min_runtime_version` 版本兼容硬过滤已完成（§7.2 #5/§11.2/§12.3）：
+`POST /v1/tasks` 新增可选 `min_runtime_version`（`[v]major[.minor[.patch]]`，经
+`domain.NormalizeMinRuntimeVersion` 规范化为 `major.minor.patch`，非法返回
+`400 invalid_request`），持久化到迁移 `0009` 新增的 `tasks.min_runtime_version`
+（`schema_version` 变为 9），并在详情/列表/结果响应的 `task` 中按设置返回；
+`routing.Route` 与 handoff 迁移的目标校验使用 `domain.RuntimeVersionAtLeast`
+按数值核心比较节点 `version`，不满足的任务不会派发到低版本节点（无候选保持
+`queued`/`no_capacity`），handoff 目标不满足返回 `409 version_mismatch`。空约束
+任务与旧库升级保持原有行为。实现说明见
+[`docs/coordinator/38-task-min-runtime-version.md`](docs/coordinator/38-task-min-runtime-version.md)。

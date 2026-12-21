@@ -520,3 +520,49 @@ func TestUpdateTaskWithEvent(t *testing.T) {
 		t.Fatalf("illegal transition err = %v", err)
 	}
 }
+
+func TestTaskMinRuntimeVersionRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	db := openTemp(t)
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.UnixMilli(1_700_000_000_000).UTC()
+	task := sampleTask("tsk_version", now)
+	task.MinRuntimeVersion = "1.2.0"
+	if _, _, err := db.CreateTask(ctx, task, domain.IdempotencyRecord{}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	got, err := db.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MinRuntimeVersion != "1.2.0" {
+		t.Fatalf("min_runtime_version = %q, want 1.2.0", got.MinRuntimeVersion)
+	}
+	if err := db.UpdateTask(ctx, task.ID, got.Version, func(tt *domain.Task) error {
+		tt.MinRuntimeVersion = "1.3.0"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	updated, err := db.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.MinRuntimeVersion != "1.3.0" {
+		t.Fatalf("updated min_runtime_version = %q, want 1.3.0", updated.MinRuntimeVersion)
+	}
+	// Tasks without a floor keep the zero value after the migration default.
+	plain := sampleTask("tsk_plain", now.Add(time.Second))
+	if _, _, err := db.CreateTask(ctx, plain, domain.IdempotencyRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	storedPlain, err := db.GetTask(ctx, plain.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedPlain.MinRuntimeVersion != "" {
+		t.Fatalf("plain min_runtime_version = %q, want empty", storedPlain.MinRuntimeVersion)
+	}
+}

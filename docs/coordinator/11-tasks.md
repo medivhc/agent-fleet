@@ -147,3 +147,16 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
   通过 `GET /v1/tasks/{id}` 重建状态；水位等于或小于 cursor 时不发该头，回放
   保持完整。响应头只在开流时判定一次，`200` 状态码与 SSE 事件格式不变。
 - 实现与测试见 [`35-sse-replay-truncation.md`](35-sse-replay-truncation.md)。
+
+## 12. W-38 补记：任务级 `min_runtime_version`
+
+- 任务新增可选 `min_runtime_version`（迁移 `0009` 添加
+  `tasks.min_runtime_version TEXT NOT NULL DEFAULT ''`）；`POST /v1/tasks` 接受
+  `[v]major[.minor[.patch]]` 形式的输入并规范化为 `major.minor.patch` 落库，非法
+  格式 `400 invalid_request`；详情/列表/结果响应中的 `task` 仅在设置时输出该字段。
+- 路由硬约束第 5 条落地：节点版本与任务下限按数值核心逐段比较，空任务下限不
+  约束任何节点；设置下限后空/不可解析的节点版本（如 `fake`）被淘汰，无候选时
+  任务保持 `queued` 并记 `no_capacity`，不创建 attempt。
+- 人工 handoff 的 `Plan`/`Execute` 同样校验目标节点版本，不满足返回
+  `ErrVersionMismatch`，API 映射 `409 version_mismatch`。
+- 实现与测试见 [`38-task-min-runtime-version.md`](38-task-min-runtime-version.md)。

@@ -209,3 +209,39 @@ func TestRouteDeterministicTie(t *testing.T) {
 		t.Fatalf("task id tie break unstable: %s vs %s", third.NodeID, again.NodeID)
 	}
 }
+
+func TestRouteMinRuntimeVersionHardFilter(t *testing.T) {
+	old := healthy("node-old")
+	old.Version = "0.8.9"
+	newer := healthy("node-new")
+	newer.Version = "0.9.0"
+
+	task := baseTask()
+	task.MinRuntimeVersion = "0.9.0"
+	if d := route(t, task, old, newer); d.NodeID != "node-new" {
+		t.Fatalf("node = %s, want node-new", d.NodeID)
+	}
+	if _, err := New(Options{}).Route(context.Background(), task, []domain.Node{old}, 1); !errors.Is(err, domain.ErrNoCandidate) {
+		t.Fatalf("err = %v, want ErrNoCandidate when no node meets min_runtime_version", err)
+	}
+
+	// A v-prefixed/suffixed reported version still compares by its numeric core.
+	prefixed := healthy("node-v")
+	prefixed.Version = "v0.9.1-rc.1"
+	if d := route(t, task, old, prefixed); d.NodeID != "node-v" {
+		t.Fatalf("node = %s, want node-v", d.NodeID)
+	}
+
+	// Unparseable/empty versions fail a non-empty floor but stay eligible when
+	// the task has no floor.
+	fake := healthy("node-fake")
+	fake.Version = "fake"
+	unset := healthy("node-unset")
+	unset.Version = ""
+	if _, err := New(Options{}).Route(context.Background(), task, []domain.Node{fake, unset}, 1); !errors.Is(err, domain.ErrNoCandidate) {
+		t.Fatalf("err = %v, want ErrNoCandidate for unparseable/empty node versions", err)
+	}
+	if d := route(t, baseTask(), fake, unset); d.NodeID != "node-fake" && d.NodeID != "node-unset" {
+		t.Fatalf("unconstrained task routed to unexpected node %s", d.NodeID)
+	}
+}

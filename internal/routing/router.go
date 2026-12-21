@@ -106,6 +106,10 @@ func (r *weighted) Route(_ context.Context, t domain.Task, nodes []domain.Node, 
 		if n.MaxConcurrent > 0 && n.Running+n.Queued >= n.MaxConcurrent {
 			continue
 		}
+		// §7.2 #5: a node must satisfy the task's min_runtime_version floor.
+		if !domain.RuntimeVersionAtLeast(n.Version, t.MinRuntimeVersion) {
+			continue
+		}
 		eligible = append(eligible, n)
 	}
 	if len(eligible) == 0 {

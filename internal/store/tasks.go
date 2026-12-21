@@ -21,7 +21,7 @@ const taskColumns = `id, parent_id, root_id, issuer, source, idempotency_key, go
 	runtime_session_id, runtime_turn_id, result_json, usage_total_json,
 	usage_winning_json, last_error_json, deadline, next_attempt_at, lease_owner,
 	lease_until, version, metadata_json, created_at, updated_at, started_at,
-	finished_at`
+	finished_at, min_runtime_version`
 
 const defaultIdempotencyTTL = 24 * time.Hour
 
@@ -529,7 +529,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t domain.Task) error {
 	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO tasks (`+taskColumns+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		args...,
 	); err != nil {
 		return fmt.Errorf("store.CreateTask %s: insert: %w", t.ID, err)
@@ -550,7 +550,8 @@ UPDATE tasks SET
     aggregation = ?, assigned_node = ?, runtime_session_id = ?, runtime_turn_id = ?,
     result_json = ?, usage_total_json = ?, usage_winning_json = ?, last_error_json = ?,
     deadline = ?, next_attempt_at = ?, lease_owner = ?, lease_until = ?, version = ?,
-    metadata_json = ?, created_at = ?, updated_at = ?, started_at = ?, finished_at = ?
+    metadata_json = ?, created_at = ?, updated_at = ?, started_at = ?, finished_at = ?,
+    min_runtime_version = ?
 WHERE id = ? AND version = ?`,
 		append(args[1:], string(t.ID), expectVersion)...,
 	)
@@ -624,6 +625,7 @@ func taskArgs(t domain.Task) ([]any, error) {
 		string(usageWinning), lastError, nullTime(t.Deadline), nullTime(t.NextAttemptAt),
 		t.LeaseOwner, nullTime(t.LeaseUntil), t.Version, string(metadata), millis(t.CreatedAt),
 		millis(t.UpdatedAt), nullTime(t.StartedAt), nullTime(t.FinishedAt),
+		t.MinRuntimeVersion,
 	}, nil
 }
 
@@ -648,6 +650,7 @@ func scanTask(s scanner) (domain.Task, error) {
 		updated      int64
 		started      sql.NullInt64
 		finished     sql.NullInt64
+		minRuntime   string
 	)
 	if err := s.Scan(
 		&t.ID, &parent, &t.RootID, &t.Issuer, &t.Source, &idempotency, &t.Goal,
@@ -655,7 +658,7 @@ func scanTask(s scanner) (domain.Task, error) {
 		&t.MaxAttempts, &t.InfraFailures, &t.MaxInfraFailures, &timeoutMS, &t.ResultFormat, &t.Aggregation, &assigned,
 		&t.RuntimeSessionID, &t.RuntimeTurnID, &result, &usageTotal, &usageWinning,
 		&lastError, &deadline, &nextAttempt, &t.LeaseOwner, &leaseUntil, &t.Version,
-		&metadata, &created, &updated, &started, &finished,
+		&metadata, &created, &updated, &started, &finished, &minRuntime,
 	); err != nil {
 		return domain.Task{}, err
 	}
@@ -736,6 +739,7 @@ func scanTask(s scanner) (domain.Task, error) {
 		v := timeFromMillis(finished.Int64)
 		t.FinishedAt = &v
 	}
+	t.MinRuntimeVersion = minRuntime
 	return t, nil
 }
 

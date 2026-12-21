@@ -45,43 +45,44 @@ const DefaultMaxInfraFailures = 5
 // Task is the durable task record. Attempts is monotonic; attempt_no starts
 // at 1 and MaxAttempts must be >= 1.
 type Task struct {
-	ID               TaskID
-	ParentID         *TaskID
-	RootID           TaskID
-	Issuer           string // human / platoon / nexus / ci / node id
-	Source           string // api / platoon / cli
-	IdempotencyKey   string
-	Goal             string
-	Acceptance       string
-	Capabilities     CapabilityRequest
-	Inputs           []ArtifactRef
-	Priority         int
-	State            TaskState
-	StateReason      string
-	Attempts         int
-	MaxAttempts      int
-	InfraFailures    int           // attempts that failed on node/transport infrastructure (§9.4)
-	MaxInfraFailures int           // independent infrastructure failure budget (default 5)
-	Timeout          time.Duration // per-attempt wall clock limit
-	ResultFormat     string        // text|json
-	Aggregation      string        // none|all_success|any_success|quorum
-	AssignedNode     *NodeID
-	RuntimeSessionID string
-	RuntimeTurnID    string
-	Result           *TaskResult
-	UsageTotal       Usage // sum over all attempts (billing view)
-	UsageWinning     Usage // winning attempt (result view)
-	LastError        *TaskError
-	Deadline         *time.Time
-	NextAttemptAt    *time.Time
-	LeaseOwner       string
-	LeaseUntil       *time.Time
-	Version          int64
-	Metadata         map[string]string
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
-	StartedAt        *time.Time
-	FinishedAt       *time.Time
+	ID                TaskID
+	ParentID          *TaskID
+	RootID            TaskID
+	Issuer            string // human / platoon / nexus / ci / node id
+	Source            string // api / platoon / cli
+	IdempotencyKey    string
+	Goal              string
+	Acceptance        string
+	Capabilities      CapabilityRequest
+	Inputs            []ArtifactRef
+	Priority          int
+	State             TaskState
+	StateReason       string
+	Attempts          int
+	MaxAttempts       int
+	InfraFailures     int           // attempts that failed on node/transport infrastructure (§9.4)
+	MaxInfraFailures  int           // independent infrastructure failure budget (default 5)
+	Timeout           time.Duration // per-attempt wall clock limit
+	ResultFormat      string        // text|json
+	Aggregation       string        // none|all_success|any_success|quorum
+	MinRuntimeVersion string        // runtime version floor (§7.2 #5), canonical major.minor.patch or empty
+	AssignedNode      *NodeID
+	RuntimeSessionID  string
+	RuntimeTurnID     string
+	Result            *TaskResult
+	UsageTotal        Usage // sum over all attempts (billing view)
+	UsageWinning      Usage // winning attempt (result view)
+	LastError         *TaskError
+	Deadline          *time.Time
+	NextAttemptAt     *time.Time
+	LeaseOwner        string
+	LeaseUntil        *time.Time
+	Version           int64
+	Metadata          map[string]string
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	StartedAt         *time.Time
+	FinishedAt        *time.Time
 }
 
 // Attempt is one dispatch of a task to one node.

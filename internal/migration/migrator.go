@@ -32,6 +32,9 @@ var (
 	ErrTargetUnhealthy = errors.New("migration: target node is not healthy")
 	// ErrCapabilityMismatch is returned when the target misses required caps.
 	ErrCapabilityMismatch = errors.New("migration: target node misses required capabilities")
+	// ErrVersionMismatch is returned when the target node version is below the
+	// task's min_runtime_version floor (§7.2 #5).
+	ErrVersionMismatch = errors.New("migration: target node version below task min_runtime_version")
 	// ErrSameNode is returned when source and target are the same node.
 	ErrSameNode = errors.New("migration: source and target node are identical")
 	// ErrNoAttempt is returned when the task has no attempt to migrate from.
@@ -133,6 +136,9 @@ func (m *migrator) Plan(ctx context.Context, t domain.Task, from, to domain.Node
 		return Plan{}, fmt.Errorf("migration.Plan %s: target %s is %s: %w", t.ID, to.ID, to.Status, ErrTargetUnhealthy)
 	}
 	if err := checkCapabilities(t, to); err != nil {
+		return Plan{}, err
+	}
+	if err := checkRuntimeVersion(t, to); err != nil {
 		return Plan{}, err
 	}
 
@@ -244,6 +250,9 @@ func (m *migrator) Execute(ctx context.Context, p Plan) (Result, error) {
 		return Result{}, fmt.Errorf("migration.Execute %s: target %s is %s: %w", t.ID, target.ID, target.Status, ErrTargetUnhealthy)
 	}
 	if err := checkCapabilities(t, target); err != nil {
+		return Result{}, err
+	}
+	if err := checkRuntimeVersion(t, target); err != nil {
 		return Result{}, err
 	}
 	targetClient, err := m.runtime.ForNode(ctx, target)
@@ -955,6 +964,16 @@ func checkCapabilities(t domain.Task, n domain.Node) error {
 				return fmt.Errorf("migration: target %s capability models=%q does not allow %q: %w", n.ID, models, model, ErrCapabilityMismatch)
 			}
 		}
+	}
+	return nil
+}
+
+// checkRuntimeVersion enforces the task's min_runtime_version floor for
+// handoff targets, mirroring the routing hard filter (§7.2 #5).
+func checkRuntimeVersion(t domain.Task, n domain.Node) error {
+	if !domain.RuntimeVersionAtLeast(n.Version, t.MinRuntimeVersion) {
+		return fmt.Errorf("migration: target %s version %q does not satisfy min_runtime_version %q: %w",
+			n.ID, n.Version, t.MinRuntimeVersion, ErrVersionMismatch)
 	}
 	return nil
 }

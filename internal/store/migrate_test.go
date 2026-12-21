@@ -50,8 +50,8 @@ func TestMigrateCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := db.write.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 8 {
-		t.Fatalf("schema_migrations rows = %d, want 8", count)
+	if count != 9 {
+		t.Fatalf("schema_migrations rows = %d, want 9", count)
 	}
 	for _, trigger := range []string{"audit_no_update", "audit_no_delete"} {
 		var name string

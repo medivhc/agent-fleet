@@ -698,3 +698,61 @@ func TestExecutePhysicalImportFailureRecordsFailed(t *testing.T) {
 		t.Fatalf("task mutated on failure: %+v", after)
 	}
 }
+
+func TestPlanAndExecuteEnforceMinRuntimeVersion(t *testing.T) {
+	ctx := context.Background()
+	db := openMigDB(t)
+	fakeOld := testutil.NewFakeRuntime(t)
+	fakeNew := testutil.NewFakeRuntime(t)
+	from := addNode(t, db, "node-a", fakeOld.URL(), domain.NodeHealthy, map[string]string{"os": "linux"}, nil)
+	from.Version = "1.0.0"
+	from.LastHeartbeat = time.Now().UTC()
+	from.UpdatedAt = from.LastHeartbeat
+	if err := db.UpsertNode(ctx, from); err != nil {
+		t.Fatal(err)
+	}
+	to := addNode(t, db, "node-b", fakeNew.URL(), domain.NodeHealthy, map[string]string{"os": "linux"}, nil)
+	to.Version = "0.8.0"
+	to.LastHeartbeat = time.Now().UTC()
+	to.UpdatedAt = to.LastHeartbeat
+	if err := db.UpsertNode(ctx, to); err != nil {
+		t.Fatal(err)
+	}
+	mig := New(db, testFactory{}, Options{IDs: id.New()})
+	addTask(t, db, "tsk_ver", nil, map[string]string{"os": "linux"}, false)
+	addAttempt(t, db, "tsk_ver", "att_1", 1, "node-a", domain.AttemptRunning, "ses_1", "trn_1")
+	task := mustTask(t, db, "tsk_ver")
+	task.MinRuntimeVersion = "0.9.0"
+	if err := db.UpdateTask(ctx, task.ID, task.Version, func(tt *domain.Task) error {
+		tt.MinRuntimeVersion = "0.9.0"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task = mustTask(t, db, task.ID)
+
+	if _, err := mig.Plan(ctx, task, from, to); !errors.Is(err, ErrVersionMismatch) {
+		t.Fatalf("Plan err = %v, want ErrVersionMismatch", err)
+	}
+	// Raising the target version to the exact floor makes Plan succeed.
+	to.Version = "0.9.0"
+	if err := db.UpsertNode(ctx, to); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := mig.Plan(ctx, task, from, to)
+	if err != nil {
+		t.Fatalf("Plan with matching version: %v", err)
+	}
+	// Execute re-checks the target after reloading it from the store.
+	if err := db.UpsertNode(ctx, from); err != nil {
+		t.Fatal(err)
+	}
+	lower := to
+	lower.Version = "0.8.5"
+	if err := db.UpsertNode(ctx, lower); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mig.Execute(ctx, plan); !errors.Is(err, ErrVersionMismatch) {
+		t.Fatalf("Execute err = %v, want ErrVersionMismatch", err)
+	}
+}

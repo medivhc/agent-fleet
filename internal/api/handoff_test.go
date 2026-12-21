@@ -232,6 +232,17 @@ func TestHandoffErrors(t *testing.T) {
 		t.Fatalf("capability code = %q", got.Error.Code)
 	}
 
+	// Runtime version floor mismatch (fixture nodes report no version).
+	f.createTaskWithAttempt(t, `{"goal":"new runtime","min_runtime_version":"1.0.0"}`, "", "att_ver")
+	verTask := taskIDFromAttempt(t, f.db, "att_ver")
+	rec = doJSON(t, f.srv, http.MethodPost, "/v1/tasks/"+verTask+"/handoff", `{"to_node":"node-b"}`, nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("version status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if got := decode[errorBody](t, rec); got.Error.Code != "version_mismatch" {
+		t.Fatalf("version code = %q", got.Error.Code)
+	}
+
 	// migration=never.
 	f.createTaskWithAttempt(t, `{"goal":"no migrate","metadata":{"migration":"never"}}`, "", "att_never")
 	neverTask := taskIDFromAttempt(t, f.db, "att_never")

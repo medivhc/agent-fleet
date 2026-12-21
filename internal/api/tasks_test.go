@@ -538,3 +538,64 @@ func TestTaskViewsExposeUsageTotals(t *testing.T) {
 		t.Fatalf("list usage = %+v", list.Tasks)
 	}
 }
+
+func TestCreateTaskMinRuntimeVersionValidationAndView(t *testing.T) {
+	srv, _ := newTaskServer(t)
+
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"no floor"}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("default status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	plain := decode[taskCreatedResponse](t, rec)
+	detailRec := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+plain.ID, "", nil)
+	plainView := decode[taskDetailResponse](t, detailRec).Task
+	if plainView.MinRuntimeVersion != "" {
+		t.Fatalf("default min_runtime_version = %q, want empty", plainView.MinRuntimeVersion)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := raw["task"].(map[string]any)["min_runtime_version"]; present {
+		t.Fatalf("unset min_runtime_version should be omitted: %s", detailRec.Body.String())
+	}
+
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"needs new runtime","min_runtime_version":"v1.2"}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("canonical status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+	detailRec = doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("get status = %d body = %s", detailRec.Code, detailRec.Body.String())
+	}
+	view := decode[taskDetailResponse](t, detailRec).Task
+	if view.MinRuntimeVersion != "1.2.0" {
+		t.Fatalf("min_runtime_version = %q, want canonical 1.2.0", view.MinRuntimeVersion)
+	}
+	listRec := doJSON(t, srv, http.MethodGet, "/v1/tasks", "", nil)
+	list := decode[listTasksResponse](t, listRec)
+	found := false
+	for _, task := range list.Tasks {
+		if task.ID == created.ID {
+			found = true
+			if task.MinRuntimeVersion != "1.2.0" {
+				t.Fatalf("list min_runtime_version = %q, want 1.2.0", task.MinRuntimeVersion)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("created task missing from list: %+v", list.Tasks)
+	}
+
+	for _, bad := range []string{"dev", "1.2.3.4", "1.2-rc1", "-1", "1.x"} {
+		payload := `{"goal":"bad floor","min_runtime_version":"` + bad + `"}`
+		rec = doJSON(t, srv, http.MethodPost, "/v1/tasks", payload, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid min_runtime_version %q status = %d body = %s", bad, rec.Code, rec.Body.String())
+		}
+		if body := decode[errorBody](t, rec); body.Error.Code != "invalid_request" {
+			t.Fatalf("invalid min_runtime_version %q code = %q", bad, body.Error.Code)
+		}
+	}
+}

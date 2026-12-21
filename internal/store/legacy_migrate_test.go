@@ -60,9 +60,18 @@ func TestMigrateDedupesLegacyArtifactRowsBeforeUniqueIndex(t *testing.T) {
 		"0004_task_infra_failures.sql", "0005_node_dispatch_failures.sql",
 	})
 	now := time.UnixMilli(1_700_000_000_000).UTC()
+	// The legacy database predates W-38's min_runtime_version column, so seed
+	// the task with the columns that existed in 0001..0005 instead of going
+	// through the current CreateTask helper (which writes the new column).
 	task := sampleTask("tsk_legacy", now)
-	if _, _, err := db.CreateTask(ctx, task, domain.IdempotencyRecord{}); err != nil {
-		t.Fatal(err)
+	if _, err := db.write.ExecContext(ctx, `
+INSERT INTO tasks (id, root_id, issuer, source, goal, state, max_attempts, timeout_ms,
+    result_format, aggregation, version, metadata_json, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		string(task.ID), string(task.RootID), task.Issuer, task.Source, task.Goal,
+		string(task.State), task.MaxAttempts, task.Timeout.Milliseconds(), task.ResultFormat,
+		task.Aggregation, task.Version, `{}`, millis(task.CreatedAt), millis(task.UpdatedAt)); err != nil {
+		t.Fatalf("legacy task insert: %v", err)
 	}
 	if err := db.UpsertNode(ctx, domain.Node{
 		ID: "node-a", Status: domain.NodeHealthy, MaxConcurrent: 4, Weight: 1,

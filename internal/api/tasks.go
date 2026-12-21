@@ -26,19 +26,20 @@ const (
 )
 
 type createTaskRequest struct {
-	Goal             string                   `json:"goal"`
-	Acceptance       string                   `json:"acceptance"`
-	To               string                   `json:"to,omitempty"` // platoon target hint (§12.8)
-	ParentID         *string                  `json:"parent_id"`
-	Capabilities     domain.CapabilityRequest `json:"capabilities"`
-	Inputs           []domain.ArtifactRef     `json:"inputs,omitempty"`
-	Priority         *int                     `json:"priority"`
-	MaxAttempts      *int                     `json:"max_attempts"`
-	MaxInfraFailures *int                     `json:"max_infra_failures"`
-	Timeout          string                   `json:"timeout"`
-	ResultFormat     string                   `json:"result_format"`
-	Aggregation      string                   `json:"aggregation"`
-	Metadata         map[string]string        `json:"metadata"`
+	Goal              string                   `json:"goal"`
+	Acceptance        string                   `json:"acceptance"`
+	To                string                   `json:"to,omitempty"` // platoon target hint (§12.8)
+	ParentID          *string                  `json:"parent_id"`
+	Capabilities      domain.CapabilityRequest `json:"capabilities"`
+	Inputs            []domain.ArtifactRef     `json:"inputs,omitempty"`
+	Priority          *int                     `json:"priority"`
+	MaxAttempts       *int                     `json:"max_attempts"`
+	MaxInfraFailures  *int                     `json:"max_infra_failures"`
+	MinRuntimeVersion string                   `json:"min_runtime_version"`
+	Timeout           string                   `json:"timeout"`
+	ResultFormat      string                   `json:"result_format"`
+	Aggregation       string                   `json:"aggregation"`
+	Metadata          map[string]string        `json:"metadata"`
 }
 
 type taskCreatedResponse struct {
@@ -50,40 +51,41 @@ type taskCreatedResponse struct {
 }
 
 type taskView struct {
-	ID               string                   `json:"id"`
-	ParentID         *string                  `json:"parent_id,omitempty"`
-	RootID           string                   `json:"root_id"`
-	Issuer           string                   `json:"issuer"`
-	Source           string                   `json:"source"`
-	Goal             string                   `json:"goal"`
-	Acceptance       string                   `json:"acceptance,omitempty"`
-	Capabilities     domain.CapabilityRequest `json:"capabilities"`
-	Inputs           []domain.ArtifactRef     `json:"inputs,omitempty"`
-	Priority         int                      `json:"priority"`
-	State            domain.TaskState         `json:"state"`
-	StateReason      string                   `json:"state_reason,omitempty"`
-	Attempts         int                      `json:"attempts"`
-	MaxAttempts      int                      `json:"max_attempts"`
-	InfraFailures    int                      `json:"infra_failures"`
-	MaxInfraFailures int                      `json:"max_infra_failures"`
-	TimeoutMS        int64                    `json:"timeout_ms,omitempty"`
-	ResultFormat     string                   `json:"result_format"`
-	Aggregation      string                   `json:"aggregation"`
-	AssignedNode     *string                  `json:"assigned_node,omitempty"`
-	RuntimeSessionID string                   `json:"runtime_session_id,omitempty"`
-	RuntimeTurnID    string                   `json:"runtime_turn_id,omitempty"`
-	Result           *domain.TaskResult       `json:"result,omitempty"`
-	UsageTotal       domain.Usage             `json:"usage_total"`
-	UsageWinning     domain.Usage             `json:"usage_winning"`
-	LastError        *domain.TaskError        `json:"last_error,omitempty"`
-	Deadline         *time.Time               `json:"deadline,omitempty"`
-	NextAttemptAt    *time.Time               `json:"next_attempt_at,omitempty"`
-	Metadata         map[string]string        `json:"metadata,omitempty"`
-	CreatedAt        time.Time                `json:"created_at"`
-	UpdatedAt        time.Time                `json:"updated_at"`
-	StartedAt        *time.Time               `json:"started_at,omitempty"`
-	FinishedAt       *time.Time               `json:"finished_at,omitempty"`
-	Version          int64                    `json:"version"`
+	ID                string                   `json:"id"`
+	ParentID          *string                  `json:"parent_id,omitempty"`
+	RootID            string                   `json:"root_id"`
+	Issuer            string                   `json:"issuer"`
+	Source            string                   `json:"source"`
+	Goal              string                   `json:"goal"`
+	Acceptance        string                   `json:"acceptance,omitempty"`
+	Capabilities      domain.CapabilityRequest `json:"capabilities"`
+	Inputs            []domain.ArtifactRef     `json:"inputs,omitempty"`
+	Priority          int                      `json:"priority"`
+	State             domain.TaskState         `json:"state"`
+	StateReason       string                   `json:"state_reason,omitempty"`
+	Attempts          int                      `json:"attempts"`
+	MaxAttempts       int                      `json:"max_attempts"`
+	InfraFailures     int                      `json:"infra_failures"`
+	MaxInfraFailures  int                      `json:"max_infra_failures"`
+	MinRuntimeVersion string                   `json:"min_runtime_version,omitempty"`
+	TimeoutMS         int64                    `json:"timeout_ms,omitempty"`
+	ResultFormat      string                   `json:"result_format"`
+	Aggregation       string                   `json:"aggregation"`
+	AssignedNode      *string                  `json:"assigned_node,omitempty"`
+	RuntimeSessionID  string                   `json:"runtime_session_id,omitempty"`
+	RuntimeTurnID     string                   `json:"runtime_turn_id,omitempty"`
+	Result            *domain.TaskResult       `json:"result,omitempty"`
+	UsageTotal        domain.Usage             `json:"usage_total"`
+	UsageWinning      domain.Usage             `json:"usage_winning"`
+	LastError         *domain.TaskError        `json:"last_error,omitempty"`
+	Deadline          *time.Time               `json:"deadline,omitempty"`
+	NextAttemptAt     *time.Time               `json:"next_attempt_at,omitempty"`
+	Metadata          map[string]string        `json:"metadata,omitempty"`
+	CreatedAt         time.Time                `json:"created_at"`
+	UpdatedAt         time.Time                `json:"updated_at"`
+	StartedAt         *time.Time               `json:"started_at,omitempty"`
+	FinishedAt        *time.Time               `json:"finished_at,omitempty"`
+	Version           int64                    `json:"version"`
 }
 
 type attemptView struct {
@@ -156,6 +158,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	inputs, err := domain.NormalizeInputArtifacts(req.Inputs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
+		return
+	}
+	minRuntimeVersion, err := domain.NormalizeMinRuntimeVersion(req.MinRuntimeVersion)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
 		return
@@ -263,25 +270,26 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task := domain.Task{
-		ID:               domain.TaskID(s.deps.IDs.New(domain.PrefixTask)),
-		ParentID:         toTaskID(parentID),
-		Issuer:           issuer,
-		Source:           source,
-		Goal:             req.Goal,
-		Acceptance:       req.Acceptance,
-		Capabilities:     req.Capabilities,
-		Inputs:           inputs,
-		Priority:         priority,
-		State:            domain.TaskQueued,
-		MaxAttempts:      maxAttempts,
-		MaxInfraFailures: maxInfraFailures,
-		Timeout:          timeout,
-		ResultFormat:     resultFormat,
-		Aggregation:      aggregation,
-		Metadata:         metadata,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-		Version:          1,
+		ID:                domain.TaskID(s.deps.IDs.New(domain.PrefixTask)),
+		ParentID:          toTaskID(parentID),
+		Issuer:            issuer,
+		Source:            source,
+		Goal:              req.Goal,
+		Acceptance:        req.Acceptance,
+		Capabilities:      req.Capabilities,
+		Inputs:            inputs,
+		Priority:          priority,
+		State:             domain.TaskQueued,
+		MaxAttempts:       maxAttempts,
+		MaxInfraFailures:  maxInfraFailures,
+		MinRuntimeVersion: minRuntimeVersion,
+		Timeout:           timeout,
+		ResultFormat:      resultFormat,
+		Aggregation:       aggregation,
+		Metadata:          metadata,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Version:           1,
 	}
 	task.RootID = task.ID
 	if rootID != "" {
@@ -686,37 +694,38 @@ func requestActor(r *http.Request) string {
 
 func newTaskView(t domain.Task) taskView {
 	v := taskView{
-		ID:               string(t.ID),
-		RootID:           string(t.RootID),
-		Issuer:           t.Issuer,
-		Source:           t.Source,
-		Goal:             t.Goal,
-		Acceptance:       t.Acceptance,
-		Capabilities:     t.Capabilities,
-		Inputs:           t.Inputs,
-		Priority:         t.Priority,
-		State:            t.State,
-		StateReason:      t.StateReason,
-		Attempts:         t.Attempts,
-		MaxAttempts:      t.MaxAttempts,
-		InfraFailures:    t.InfraFailures,
-		MaxInfraFailures: t.MaxInfraFailures,
-		ResultFormat:     t.ResultFormat,
-		Aggregation:      t.Aggregation,
-		RuntimeSessionID: t.RuntimeSessionID,
-		RuntimeTurnID:    t.RuntimeTurnID,
-		Result:           t.Result,
-		UsageTotal:       t.UsageTotal,
-		UsageWinning:     t.UsageWinning,
-		LastError:        t.LastError,
-		Deadline:         t.Deadline,
-		NextAttemptAt:    t.NextAttemptAt,
-		Metadata:         t.Metadata,
-		CreatedAt:        t.CreatedAt,
-		UpdatedAt:        t.UpdatedAt,
-		StartedAt:        t.StartedAt,
-		FinishedAt:       t.FinishedAt,
-		Version:          t.Version,
+		ID:                string(t.ID),
+		RootID:            string(t.RootID),
+		Issuer:            t.Issuer,
+		Source:            t.Source,
+		Goal:              t.Goal,
+		Acceptance:        t.Acceptance,
+		Capabilities:      t.Capabilities,
+		Inputs:            t.Inputs,
+		Priority:          t.Priority,
+		State:             t.State,
+		StateReason:       t.StateReason,
+		Attempts:          t.Attempts,
+		MaxAttempts:       t.MaxAttempts,
+		InfraFailures:     t.InfraFailures,
+		MaxInfraFailures:  t.MaxInfraFailures,
+		MinRuntimeVersion: t.MinRuntimeVersion,
+		ResultFormat:      t.ResultFormat,
+		Aggregation:       t.Aggregation,
+		RuntimeSessionID:  t.RuntimeSessionID,
+		RuntimeTurnID:     t.RuntimeTurnID,
+		Result:            t.Result,
+		UsageTotal:        t.UsageTotal,
+		UsageWinning:      t.UsageWinning,
+		LastError:         t.LastError,
+		Deadline:          t.Deadline,
+		NextAttemptAt:     t.NextAttemptAt,
+		Metadata:          t.Metadata,
+		CreatedAt:         t.CreatedAt,
+		UpdatedAt:         t.UpdatedAt,
+		StartedAt:         t.StartedAt,
+		FinishedAt:        t.FinishedAt,
+		Version:           t.Version,
 	}
 	if t.Timeout > 0 {
 		v.TimeoutMS = t.Timeout.Milliseconds()
