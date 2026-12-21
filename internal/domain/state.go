@@ -4,11 +4,11 @@ package domain
 // "Any non-terminal -> cancelled" is folded into CanTransition.
 var TaskTransitions = map[TaskState][]TaskState{
 	TaskQueued:        {TaskScheduled, TaskFailed, TaskAwaitingHuman, TaskCancelled},
-	TaskScheduled:     {TaskDispatching, TaskRetryWait, TaskAwaitingHuman, TaskCancelled},
+	TaskScheduled:     {TaskDispatching, TaskRetryWait, TaskFailed, TaskAwaitingHuman, TaskCancelled},
 	TaskDispatching:   {TaskRunning, TaskRetryWait, TaskFailed, TaskAwaitingHuman, TaskCancelled},
 	TaskRunning:       {TaskAggregating, TaskRetryWait, TaskFailed, TaskAwaitingHuman, TaskCancelled},
 	TaskAggregating:   {TaskSucceeded, TaskFailed, TaskAwaitingHuman, TaskCancelled},
-	TaskRetryWait:     {TaskQueued, TaskAwaitingHuman, TaskCancelled},
+	TaskRetryWait:     {TaskQueued, TaskFailed, TaskAwaitingHuman, TaskCancelled},
 	TaskAwaitingHuman: {TaskQueued},
 }
 

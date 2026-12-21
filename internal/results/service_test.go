@@ -589,6 +589,63 @@ func TestReportInfraFailureBudgetAndRetryRoutingState(t *testing.T) {
 	})
 }
 
+func TestReportAttemptAfterDeadlineFailsWithoutRetry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	for _, tc := range []struct {
+		name  string
+		state domain.AttemptState
+		err   *domain.TaskError
+	}{
+		{
+			name:  "retryable failure becomes deadline_exceeded",
+			state: domain.AttemptFailed,
+			err:   &domain.TaskError{Code: "provider_error", Message: "boom", Retryable: true},
+		},
+		{
+			name:  "late success still fails at deadline",
+			state: domain.AttemptSucceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := testutil.NewDB(t)
+			clock := testutil.NewFakeClock(now)
+			svc := newService(t, db, clock, 0)
+			id := domain.TaskID("tsk_deadline_" + tc.state)
+			task := runningTask(t, db, id, nil, "none", now)
+			deadline := now.Add(-time.Second)
+			updateStoredTask(t, db, task.ID, func(tt *domain.Task) {
+				tt.Deadline = &deadline
+				tt.MaxAttempts = 5
+				tt.Metadata = map[string]string{"on_exhausted": "human"}
+			})
+			updated, err := svc.ReportAttempt(ctx, task.ID, results.Report{
+				AttemptID: domain.AttemptID("att_" + string(id)),
+				State:     tc.state,
+				Error:     tc.err,
+				Result:    domain.TaskResult{Summary: "late"},
+			})
+			if err != nil {
+				t.Fatalf("ReportAttempt: %v", err)
+			}
+			if updated.State != domain.TaskFailed || updated.LastError == nil ||
+				updated.LastError.Code != "deadline_exceeded" || updated.LastError.Retryable ||
+				updated.NextAttemptAt != nil || updated.InfraFailures != 0 ||
+				updated.FinishedAt == nil || !updated.FinishedAt.Equal(now) {
+				t.Fatalf("deadline task = %+v last_error=%+v", updated, updated.LastError)
+			}
+			events, _, err := db.ListTaskEvents(ctx, task.ID, 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasEvent(events, domain.EventTaskRetry) || !hasEvent(events, domain.EventTaskFailed) {
+				t.Fatalf("events = %v, want task.failed without task.retry", eventTypes(events))
+			}
+		})
+	}
+}
+
 func TestParentAggregationAllSuccess(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0).UTC()

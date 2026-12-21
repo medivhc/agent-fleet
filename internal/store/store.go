@@ -32,6 +32,8 @@ type Store interface {
 	GetTask(ctx context.Context, id domain.TaskID) (domain.Task, error)
 	ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Task, string, error)
 	ListQueuedForClaim(ctx context.Context, now time.Time, agingAfter time.Duration, limit int) ([]domain.Task, error)
+	ListExpiredTasks(ctx context.Context, now time.Time, limit int) ([]domain.Task, error)
+	ExpireTask(ctx context.Context, id domain.TaskID, now time.Time) (domain.Task, []domain.Attempt, error)
 	CountActiveTasksByIssuer(ctx context.Context) (map[string]int, error)
 	CancelTask(ctx context.Context, id domain.TaskID, actor string) (int, error)
 	RetryTask(ctx context.Context, id domain.TaskID, actor string) (domain.Task, error)

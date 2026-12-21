@@ -37,6 +37,7 @@ type createTaskRequest struct {
 	MaxInfraFailures  *int                     `json:"max_infra_failures"`
 	MinRuntimeVersion string                   `json:"min_runtime_version"`
 	Timeout           string                   `json:"timeout"`
+	Deadline          *time.Time               `json:"deadline,omitempty"`
 	ResultFormat      string                   `json:"result_format"`
 	Aggregation       string                   `json:"aggregation"`
 	Metadata          map[string]string        `json:"metadata"`
@@ -223,6 +224,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Clock != nil {
 		now = s.deps.Clock.Now()
 	}
+	var deadline *time.Time
+	if req.Deadline != nil {
+		d := req.Deadline.UTC()
+		deadline = &d
+	}
 
 	parentID := req.ParentID
 	if parentID != nil && *parentID == "" {
@@ -284,6 +290,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		MaxInfraFailures:  maxInfraFailures,
 		MinRuntimeVersion: minRuntimeVersion,
 		Timeout:           timeout,
+		Deadline:          deadline,
 		ResultFormat:      resultFormat,
 		Aggregation:       aggregation,
 		Metadata:          metadata,

@@ -188,7 +188,12 @@ func (d *HTTPDispatcher) Reconcile(ctx context.Context, t domain.Task, a domain.
 	if err != nil {
 		return d.fail(ctx, a, domain.AttemptLost, "runtime_client_error", err.Error(), true)
 	}
-	if d.timedOut(t, a, d.clock.Now().UTC()) {
+	now := d.clock.Now().UTC()
+	if deadlinePassed(t, now) {
+		d.cancelSession(client, a.RuntimeSessionID)
+		return d.fail(ctx, a, domain.AttemptFailed, "deadline_exceeded", "task deadline passed", false)
+	}
+	if d.timedOut(t, a, now) {
 		d.cancelSession(client, a.RuntimeSessionID)
 		return d.fail(ctx, a, domain.AttemptFailed, "task_timeout", "attempt exceeded task timeout", retryOnTimeout(t))
 	}
@@ -481,7 +486,13 @@ func (d *HTTPDispatcher) awaitPrecheck(ctx context.Context, t domain.Task, a dom
 			return true, a, nil
 		}
 	}
-	if d.timedOut(t, a, d.clock.Now().UTC()) {
+	now := d.clock.Now().UTC()
+	if deadlinePassed(t, now) {
+		d.cancelSession(client, a.RuntimeSessionID)
+		out, err := d.fail(ctx, a, domain.AttemptFailed, "deadline_exceeded", "task deadline passed", false)
+		return true, out, err
+	}
+	if d.timedOut(t, a, now) {
 		d.cancelSession(client, a.RuntimeSessionID)
 		out, err := d.fail(ctx, a, domain.AttemptFailed, "task_timeout", "attempt exceeded task timeout", retryOnTimeout(t))
 		return true, out, err
@@ -743,6 +754,13 @@ func resetTimer(timer *time.Timer, d time.Duration) {
 		}
 	}
 	timer.Reset(d)
+}
+
+// deadlinePassed reports whether the task's absolute deadline has been
+// reached. Task deadlines beat per-attempt timeouts so an expired task fails
+// with deadline_exceeded instead of burning another retry.
+func deadlinePassed(task domain.Task, now time.Time) bool {
+	return task.Deadline != nil && !now.Before(*task.Deadline)
 }
 
 // settledTimeout is wired by await before calling timedOut with the real

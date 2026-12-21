@@ -2028,6 +2028,16 @@ COMMIT;
 > `taskView.Inputs` 返回；dispatcher 的 turn input 在首次派发与重试中携带这些
 > URI。见 [`docs/coordinator/34-task-inputs.md`](coordinator/34-task-inputs.md)。
 
+> **W-40 补记（任务级 `deadline` 落地）**：`POST /v1/tasks` 现接受可选
+> `deadline`（RFC3339 字符串，非法返回 `400 invalid_request`，合法值归一 UTC 写入
+> 既有 `tasks.deadline` 列并经任务详情/列表返回）。调度器每轮队列与对账先处理
+> 到期任务：queued 直接 `failed/deadline_exceeded` 不派发；`scheduled`/`dispatching`/
+> `running`/`retry_wait`/`aggregating` 在单一事务内将任务与活跃 attempt 置为
+> `failed/deadline_exceeded`（非重试），随后后台有界取消 runtime session（失败写
+> `cancel_error`）；dispatcher 的等待/对账与 results 聚合均以任务 deadline 优先于
+> attempt timeout、重试与 `on_exhausted=human`。`awaiting_human` 属终态不自动过期。
+> 见 [`docs/coordinator/40-task-deadline.md`](coordinator/40-task-deadline.md)。
+
 ### 12.4 `GET /v1/tasks/{id}`
 
 返回 task + 最近 attempt + result + children 摘要；不返回完整 transcript（避免大响应）。

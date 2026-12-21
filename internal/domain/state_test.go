@@ -11,6 +11,10 @@ func TestCanTransitionLegal(t *testing.T) {
 		{TaskAggregating, TaskSucceeded},
 		{TaskRunning, TaskRetryWait},
 		{TaskRetryWait, TaskQueued},
+		// W-37 deadline expiry can fail any active task before it reaches a
+		// dispatching/running state.
+		{TaskScheduled, TaskFailed},
+		{TaskRetryWait, TaskFailed},
 		{TaskAwaitingHuman, TaskQueued},
 		{TaskQueued, TaskCancelled},
 		{TaskRunning, TaskCancelled},

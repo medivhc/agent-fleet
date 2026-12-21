@@ -236,3 +236,19 @@ W-38 任务级 `min_runtime_version` 版本兼容硬过滤已完成（§7.2 #5/�
 `queued`/`no_capacity`），handoff 目标不满足返回 `409 version_mismatch`。空约束
 任务与旧库升级保持原有行为。实现说明见
 [`docs/coordinator/38-task-min-runtime-version.md`](docs/coordinator/38-task-min-runtime-version.md)。
+
+## W-40 补记
+
+W-40 任务级 `deadline` 接线与活跃任务到期执行已完成：`POST /v1/tasks` 现接受可选
+RFC3339 字符串 `deadline`（非法返回 `400 invalid_request`），归一化为 UTC 后写入
+既有 `tasks.deadline` 列并通过任务详情/列表返回；调度器在每轮队列与对账开头先
+过期到期任务：queued 任务直接 `failed/deadline_exceeded` 不派发，`scheduled`/
+`dispatching`/`running`/`retry_wait`/`aggregating` 经 `Store.ExpireTask`
+单事务将任务与活跃 attempt 置为 `failed/deadline_exceeded`（非重试、清 lease/
+next_attempt_at、写 `task.failed` 与 `task.expired` 审计），再复用后台有界取消
+（默认 5s，失败写 `cancel_error`）向 runtime 发 cancel；dispatcher 的
+`Reconcile`/`awaitPrecheck` 与 results 的聚合都把任务 deadline 置于 attempt
+timeout、重试与 `on_exhausted=human` 之前，迟到结果/成功上报不会覆盖已过期终态，
+也不会消耗 `infra_failures` 或把健康节点降级。`awaiting_human` 属终态不自动过期；
+不新增迁移、配置或 HTTP 路由，`schema_version` 仍为 9。实现说明见
+[`docs/coordinator/40-task-deadline.md`](docs/coordinator/40-task-deadline.md)。

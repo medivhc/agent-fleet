@@ -160,3 +160,20 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
 - 人工 handoff 的 `Plan`/`Execute` 同样校验目标节点版本，不满足返回
   `ErrVersionMismatch`，API 映射 `409 version_mismatch`。
 - 实现与测试见 [`38-task-min-runtime-version.md`](38-task-min-runtime-version.md)。
+
+## 13. W-40 补记：任务级 `deadline`
+
+- `POST /v1/tasks` 接受可选 RFC3339 `deadline`（非法文本/类型返回
+  `400 invalid_request` 且不创建任务），合法值归一化为 UTC 后写入既有
+  `tasks.deadline` 列，并通过任务详情/列表的 `deadline` 字段返回；未提供时行为
+  不变，幂等哈希使用原始请求体自然区分不同 deadline。
+- 调度器在每轮队列与对账开头先处理到期任务：queued 任务走既有 `expireQueued`，
+  不创建 attempt；`scheduled`/`dispatching`/`running`/`retry_wait`/`aggregating`
+  经 `Store.ExpireTask` 单事务将任务与活跃 attempt 置为
+  `failed/deadline_exceeded`（`Retryable=false`、清 lease/`next_attempt_at`、
+  `finished_at=now`、写 `task.failed` 事件与 `task.expired` 审计），随后后台有界
+  取消 runtime session（失败写 `cancel_error`）；`awaiting_human` 属终态不自动过期。
+- dispatcher 的 `Reconcile`/`awaitPrecheck` 与 results 的聚合把任务 deadline
+  置于 attempt timeout、重试与 `on_exhausted=human` 之前；到期后迟到结果或成功
+  上报不能覆盖已过期终态，也不计入 `infra_failures`/节点熔断。
+- 实现与测试见 [`40-task-deadline.md`](40-task-deadline.md)。

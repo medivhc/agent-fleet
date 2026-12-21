@@ -373,6 +373,17 @@ func (s *Service) aggregateTask(ctx context.Context, taskID domain.TaskID, attem
 	}
 	res.FinishedAt = now
 
+	// A task deadline is an absolute wall-clock boundary. Even if a result
+	// report raced the scheduler loop, it must not turn an expired task into a
+	// retry/awaiting_human task or a late success (§5.2/§14.3).
+	if t.Deadline != nil && !now.Before(*t.Deadline) && t.State != domain.TaskAwaitingHuman {
+		deadlineErr := &domain.TaskError{
+			Code: "deadline_exceeded", Message: "task deadline passed", Retryable: false,
+		}
+		res.Status = domain.ResultFailed
+		return s.finalizeFailed(ctx, t, attempts, res, deadlineErr, now, t.InfraFailures)
+	}
+
 	if finished.State == domain.AttemptSucceeded {
 		if t.Aggregation == "all_success" || t.Aggregation == "any_success" || t.Aggregation == "quorum" {
 			childState, childErr := aggregate.EvaluateChildren(t.Aggregation, children, quorum(t))

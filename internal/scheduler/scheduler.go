@@ -296,6 +296,9 @@ func (s *scheduler) queueTick(ctx context.Context) {
 	if ctx.Err() != nil || s.deps.Store == nil || s.deps.Dispatcher == nil {
 		return
 	}
+	// Enforce absolute task deadlines before promoting retries, migrating or
+	// claiming work so an expired task never gets dispatched again.
+	s.expireDeadlines(ctx, s.deps.Clock.Now().UTC())
 	if s.deps.Results != nil {
 		if n, err := s.deps.Results.PromoteDueRetries(ctx, 100); err != nil {
 			if ctx.Err() == nil {
@@ -640,6 +643,55 @@ func (s *scheduler) expireQueued(ctx context.Context, t domain.Task, now time.Ti
 	})
 }
 
+// expireDeadlines fails every non-terminal task whose absolute deadline has
+// passed. Queued tasks keep the existing pre-dispatch behaviour; active tasks
+// close their attempt in the same transaction and schedule a background
+// runtime cancel, matching §5.2/§14.3 ("到期 → cancel + failed").
+func (s *scheduler) expireDeadlines(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil || s.deps.Store == nil {
+		return
+	}
+	tasks, err := s.deps.Store.ListExpiredTasks(ctx, now, 200)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.deps.Logger.Debug("list expired tasks failed", "err", err)
+		}
+		return
+	}
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		if t.State == domain.TaskQueued {
+			s.expireQueued(ctx, t, now)
+			continue
+		}
+		s.expireActiveTask(ctx, t, now)
+	}
+}
+
+func (s *scheduler) expireActiveTask(ctx context.Context, t domain.Task, now time.Time) {
+	updated, active, err := s.deps.Store.ExpireTask(ctx, t.ID, now)
+	if err != nil {
+		if !errors.Is(err, domain.ErrConflict) && !errors.Is(err, domain.ErrNotFound) && ctx.Err() == nil {
+			s.deps.Logger.Debug("expire active task failed", "task_id", t.ID, "err", err)
+		}
+		return
+	}
+	s.signalWake()
+	s.recordAudit(ctx, "task.expired", t.ID, map[string]any{
+		"state":          string(updated.State),
+		"previous_state": string(t.State),
+		"code":           "deadline_exceeded",
+		"deadline":       updated.Deadline,
+	})
+	s.deps.Logger.Info("task deadline expired",
+		"task_id", t.ID, "previous_state", string(t.State), "attempts", len(active))
+	if s.deps.Dispatcher != nil && len(active) > 0 {
+		s.cancelRuntimeAsync(ctx, active)
+	}
+}
+
 func (s *scheduler) recordAudit(ctx context.Context, action string, taskID domain.TaskID, detail map[string]any) {
 	if s.deps.Audit == nil {
 		return
@@ -663,6 +715,7 @@ func (s *scheduler) reconcileTick(ctx context.Context) {
 	if ctx.Err() != nil || s.deps.Store == nil || s.deps.Dispatcher == nil {
 		return
 	}
+	s.expireDeadlines(ctx, s.deps.Clock.Now().UTC())
 	s.autoMigrateTick(ctx)
 	for _, state := range []domain.TaskState{domain.TaskScheduled, domain.TaskDispatching, domain.TaskRunning} {
 		tasks, _, err := s.deps.Store.ListTasks(ctx, domain.TaskFilter{State: state, Limit: 200})
