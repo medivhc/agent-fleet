@@ -5,3 +5,4 @@
 | W-33 | [`w33-par-contract.md`](w33-par-contract.md) | 并行契约与一致性测试验收 |
 | W-34 | [`w34-par-acceptance.md`](w34-par-acceptance.md) | 并行任务输入/派发/取消/结果回传/分页全链路产品验收 |
 | W-35 | [`w35-par-acceptance.md`](w35-par-acceptance.md) | 并行线任务全链路复验与 SSE 回放截断水位验收 |
+| W-36 | [`w36-par-acceptance.md`](w36-par-acceptance.md) | 并行线任务全链路与审计链健康/篡改可见性验收 |
