@@ -599,3 +599,104 @@ func TestCreateTaskMinRuntimeVersionValidationAndView(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateTaskDeadlineValidationAndView(t *testing.T) {
+	srv, db := newTaskServer(t)
+
+	plainRec := doJSON(t, srv, http.MethodPost, "/v1/tasks", `{"goal":"no deadline"}`, nil)
+	if plainRec.Code != http.StatusCreated {
+		t.Fatalf("default status = %d body = %s", plainRec.Code, plainRec.Body.String())
+	}
+	plain := decode[taskCreatedResponse](t, plainRec)
+	plainDetail := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+plain.ID, "", nil)
+	if plainDetail.Code != http.StatusOK {
+		t.Fatalf("default get status = %d body = %s", plainDetail.Code, plainDetail.Body.String())
+	}
+	if view := decode[taskDetailResponse](t, plainDetail).Task; view.Deadline != nil {
+		t.Fatalf("default deadline = %v, want nil", view.Deadline)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(plainDetail.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := raw["task"].(map[string]any)["deadline"]; present {
+		t.Fatalf("unset deadline should be omitted: %s", plainDetail.Body.String())
+	}
+
+	zone := time.FixedZone("CST", 8*3600)
+	want := time.Date(2030, 1, 2, 3, 4, 5, 0, zone)
+	rec := doJSON(t, srv, http.MethodPost, "/v1/tasks",
+		`{"goal":"bounded task","deadline":"`+want.Format(time.RFC3339)+`"}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("deadline create status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	created := decode[taskCreatedResponse](t, rec)
+	stored, err := db.GetTask(context.Background(), domain.TaskID(created.ID))
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if stored.Deadline == nil || !stored.Deadline.Equal(want) || stored.Deadline.Location() != time.UTC {
+		t.Fatalf("stored deadline = %v, want %v UTC", stored.Deadline, want.UTC())
+	}
+	detailRec := doJSON(t, srv, http.MethodGet, "/v1/tasks/"+created.ID, "", nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("deadline get status = %d body = %s", detailRec.Code, detailRec.Body.String())
+	}
+	view := decode[taskDetailResponse](t, detailRec).Task
+	if view.Deadline == nil || !view.Deadline.Equal(want) || !strings.HasSuffix(view.Deadline.Format(time.RFC3339), "Z") {
+		t.Fatalf("deadline = %v, want %v UTC", view.Deadline, want.UTC())
+	}
+	list := decode[listTasksResponse](t, doJSON(t, srv, http.MethodGet, "/v1/tasks", "", nil))
+	found := false
+	for _, task := range list.Tasks {
+		if task.ID == created.ID {
+			found = true
+			if task.Deadline == nil || !task.Deadline.Equal(want) {
+				t.Fatalf("list deadline = %v, want %v", task.Deadline, want)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("created deadline task missing from list: %+v", list.Tasks)
+	}
+
+	// Past deadlines are accepted and enforced by the scheduler, matching the
+	// queued-expiry path and avoiding client/coordinator clock-skew rejects.
+	past := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	rec = doJSON(t, srv, http.MethodPost, "/v1/tasks",
+		`{"goal":"past deadline","deadline":"`+past.Format(time.RFC3339)+`"}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("past deadline status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	pastTask := decode[taskCreatedResponse](t, rec)
+	pastStored, err := db.GetTask(context.Background(), domain.TaskID(pastTask.ID))
+	if err != nil || pastStored.Deadline == nil || !pastStored.Deadline.Equal(past) {
+		t.Fatalf("past deadline task = %+v err=%v", pastStored, err)
+	}
+
+	before, _, err := db.ListTasks(context.Background(), domain.TaskFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"goal":"bad deadline","deadline":"tomorrow"}`,
+		`{"goal":"bad deadline","deadline":"2026-13-01T00:00:00Z"}`,
+		`{"goal":"bad deadline","deadline":12345}`,
+		`{"goal":"bad deadline","deadline":""}`,
+	} {
+		rec := doJSON(t, srv, http.MethodPost, "/v1/tasks", body, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid deadline %s status = %d body = %s", body, rec.Code, rec.Body.String())
+		}
+		if got := decode[errorBody](t, rec); got.Error.Code != "invalid_request" {
+			t.Fatalf("invalid deadline %s code = %q", body, got.Error.Code)
+		}
+	}
+	after, _, err := db.ListTasks(context.Background(), domain.TaskFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("invalid deadline created tasks: before=%d after=%d", len(before), len(after))
+	}
+}

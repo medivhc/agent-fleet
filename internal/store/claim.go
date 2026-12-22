@@ -47,7 +47,7 @@ func (d *DB) ClaimTask(ctx context.Context, taskID domain.TaskID, nodeID domain.
 		return domain.Claim{}, fmt.Errorf("store.ClaimTask %s: attempt number %d, want %d: %w",
 			taskID, attempt.Number, t.Attempts+1, domain.ErrConflict)
 	}
-	if t.Deadline != nil && !now.Before(*t.Deadline) {
+	if t.DeadlineExceeded(now) {
 		return domain.Claim{}, fmt.Errorf("store.ClaimTask %s: deadline passed: %w", taskID, domain.ErrConflict)
 	}
 	var node string

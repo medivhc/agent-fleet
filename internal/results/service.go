@@ -112,6 +112,15 @@ func (s *Service) ReportAttempt(ctx context.Context, taskID domain.TaskID, rep R
 	}
 
 	now := s.deps.Clock.Now().UTC()
+	if !domain.IsTerminalTaskState(task.State) && task.DeadlineExceeded(now) {
+		// The task deadline is a hard wall clock: a report that lands after it
+		// can no longer turn into success or trigger retries/on_exhausted=human.
+		rep.State = domain.AttemptFailed
+		rep.Error = &domain.TaskError{
+			Code: "deadline_exceeded", Message: "task deadline passed", Retryable: false,
+		}
+		rep.Result = domain.TaskResult{}
+	}
 	result := rep.Result
 	result.Usage = rep.Usage
 	result.Artifacts = domain.SanitizeArtifacts(result.Artifacts)
@@ -245,7 +254,9 @@ func (s *Service) PromoteDueRetries(ctx context.Context, limit int) (int, error)
 
 	promoted := 0
 	for _, t := range tasks {
-		if t.NextAttemptAt != nil && t.NextAttemptAt.After(now) {
+		// An expired deadline must not wait out retry backoff: promote the
+		// task so the scheduler's expired-queued sweep can fail it promptly.
+		if !t.DeadlineExceeded(now) && t.NextAttemptAt != nil && t.NextAttemptAt.After(now) {
 			continue
 		}
 		payload := mustJSON(map[string]any{
@@ -304,6 +315,10 @@ func (s *Service) evaluateParent(ctx context.Context, parentID domain.TaskID, de
 	}
 
 	now := s.deps.Clock.Now().UTC()
+	if target == domain.TaskSucceeded && parent.DeadlineExceeded(now) {
+		target = domain.TaskFailed
+		taskErr = &domain.TaskError{Code: "deadline_exceeded", Message: "task deadline passed", Retryable: false}
+	}
 	attempts, err := s.deps.Store.ListAttempts(ctx, parent.ID)
 	if err != nil {
 		return domain.Task{}, err
@@ -374,11 +389,12 @@ func (s *Service) aggregateTask(ctx context.Context, taskID domain.TaskID, attem
 	res.FinishedAt = now
 
 	// A task deadline is an absolute wall-clock boundary. Even if a result
-	// report raced the scheduler loop, it must not turn an expired task into a
+	// report races the scheduler loop, it must not turn an expired task into a
 	// retry/awaiting_human task or a late success (§5.2/§14.3).
-	if t.Deadline != nil && !now.Before(*t.Deadline) && t.State != domain.TaskAwaitingHuman {
+	if t.State != domain.TaskAwaitingHuman && t.DeadlineExceeded(now) {
 		deadlineErr := &domain.TaskError{
 			Code: "deadline_exceeded", Message: "task deadline passed", Retryable: false,
+			NodeID: finished.NodeID, Attempt: finished.Number,
 		}
 		res.Status = domain.ResultFailed
 		return s.finalizeFailed(ctx, t, attempts, res, deadlineErr, now, t.InfraFailures)
@@ -638,7 +654,7 @@ func (s *Service) shouldRetry(t domain.Task, taskErr *domain.TaskError, now time
 	if t.State == domain.TaskCancelled {
 		return false
 	}
-	if t.Deadline != nil && !now.Before(*t.Deadline) {
+	if t.DeadlineExceeded(now) {
 		return false
 	}
 	code := strings.ToLower(taskErr.Code)

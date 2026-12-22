@@ -252,3 +252,16 @@ timeout、重试与 `on_exhausted=human` 之前，迟到结果/成功上报不�
 也不会消耗 `infra_failures` 或把健康节点降级。`awaiting_human` 属终态不自动过期；
 不新增迁移、配置或 HTTP 路由，`schema_version` 仍为 9。实现说明见
 [`docs/coordinator/40-task-deadline.md`](docs/coordinator/40-task-deadline.md)。
+
+## W-39 补记
+
+W-39 任务绝对截止时间 `deadline` 接线与活跃任务到期执行已完成（§4.3/§5.2/§9.4/§12.3/§14.3）：
+`POST /v1/tasks` 新增可选 `deadline`（RFC3339 时间文本，非法/非字符串 `400 invalid_request`，
+归一化为 UTC 落库并在详情/列表返回；过去时间同样接受并走 queued 过期路径）；新增
+`store.ListExpiredTasks`/`ExpireTask` 与 `domain.Task.DeadlineExceeded`，补入
+`scheduled→failed`、`retry_wait→failed` 转换，调度器在队列/对账轮次先过期 queued 任务，
+并将活跃任务与 `dispatching`/`running` attempt 同事务失败为 `deadline_exceeded`、后台异步
+取消 runtime session，不重复取消/写事件；HTTP 与 platoon 派发器/对账/轮询以及结果服务
+（上报归一、汇聚、重试提升与 `shouldRetry`）均阻止 deadline 后的重试、迟到成功或
+`awaiting_human`。不新增迁移/配置/路由。实现说明见
+[`docs/coordinator/39-task-deadline.md`](docs/coordinator/39-task-deadline.md)。

@@ -116,6 +116,9 @@ func (d *HTTPDispatcher) Dispatch(ctx context.Context, t domain.Task, n domain.N
 	if d.store == nil || d.results == nil || d.runtime == nil {
 		return a, fmt.Errorf("scheduler.Dispatch: dispatcher is not configured")
 	}
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		return d.failDeadline(ctx, a, nil)
+	}
 	client, err := d.runtime.ForNode(ctx, n)
 	if err != nil {
 		return d.fail(ctx, a, domain.AttemptFailed, "runtime_client_error", err.Error(), true)
@@ -130,6 +133,9 @@ func (d *HTTPDispatcher) Dispatch(ctx context.Context, t domain.Task, n domain.N
 	if err := d.store.UpdateAttempt(ctx, a, domain.AttemptDispatching); err != nil {
 		d.cancelSession(client, session.ID)
 		return a, fmt.Errorf("scheduler.Dispatch %s: persist session: %w", a.ID, err)
+	}
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		return d.failDeadline(ctx, a, client)
 	}
 
 	turn, err := client.SubmitTurn(ctx, session.ID, buildTurnInput(t, a), turnIdempotencyKey(t, a))
@@ -146,6 +152,9 @@ func (d *HTTPDispatcher) Dispatch(ctx context.Context, t domain.Task, n domain.N
 		}
 	}
 
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		return d.failDeadline(ctx, a, client)
+	}
 	now := d.clock.Now().UTC()
 	a.RuntimeTurnID = turn.ID
 	a.State = domain.AttemptRunning
@@ -175,6 +184,10 @@ func (d *HTTPDispatcher) Reconcile(ctx context.Context, t domain.Task, a domain.
 	if domain.IsTerminalAttemptState(a.State) {
 		return a, nil
 	}
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		d.cancelStoredSession(ctx, a)
+		return d.failDeadline(ctx, a, nil)
+	}
 	if a.RuntimeSessionID == "" {
 		return d.fail(ctx, a, domain.AttemptLost, "attempt_incomplete",
 			"coordinator restarted before a runtime session was created", true)
@@ -188,12 +201,7 @@ func (d *HTTPDispatcher) Reconcile(ctx context.Context, t domain.Task, a domain.
 	if err != nil {
 		return d.fail(ctx, a, domain.AttemptLost, "runtime_client_error", err.Error(), true)
 	}
-	now := d.clock.Now().UTC()
-	if deadlinePassed(t, now) {
-		d.cancelSession(client, a.RuntimeSessionID)
-		return d.fail(ctx, a, domain.AttemptFailed, "deadline_exceeded", "task deadline passed", false)
-	}
-	if d.timedOut(t, a, now) {
+	if d.timedOut(t, a, d.clock.Now().UTC()) {
 		d.cancelSession(client, a.RuntimeSessionID)
 		return d.fail(ctx, a, domain.AttemptFailed, "task_timeout", "attempt exceeded task timeout", retryOnTimeout(t))
 	}
@@ -487,9 +495,8 @@ func (d *HTTPDispatcher) awaitPrecheck(ctx context.Context, t domain.Task, a dom
 		}
 	}
 	now := d.clock.Now().UTC()
-	if deadlinePassed(t, now) {
-		d.cancelSession(client, a.RuntimeSessionID)
-		out, err := d.fail(ctx, a, domain.AttemptFailed, "deadline_exceeded", "task deadline passed", false)
+	if t.DeadlineExceeded(now) {
+		out, err := d.failDeadline(ctx, a, client)
 		return true, out, err
 	}
 	if d.timedOut(t, a, now) {
@@ -501,6 +508,10 @@ func (d *HTTPDispatcher) awaitPrecheck(ctx context.Context, t domain.Task, a dom
 }
 
 func (d *HTTPDispatcher) pollTurn(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient) (bool, domain.Attempt, error) {
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		out, err := d.failDeadline(ctx, a, client)
+		return true, out, err
+	}
 	turn, err := client.GetTurn(ctx, a.RuntimeSessionID, a.RuntimeTurnID)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -580,6 +591,10 @@ func (d *HTTPDispatcher) consumeEventStream(ctx context.Context, t domain.Task, 
 func (d *HTTPDispatcher) handleRuntimeEvent(ctx context.Context, t domain.Task, a domain.Attempt, client runtime.RuntimeClient, ev runtime.Event, lastDelta *time.Time) (bool, domain.Attempt, error) {
 	if ctx.Err() != nil {
 		return true, a, ctx.Err()
+	}
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		out, err := d.failDeadline(ctx, a, client)
+		return true, out, err
 	}
 	typ := strings.TrimSpace(ev.Type)
 	data := eventPayloadMap(ev.Data)
@@ -754,13 +769,6 @@ func resetTimer(timer *time.Timer, d time.Duration) {
 		}
 	}
 	timer.Reset(d)
-}
-
-// deadlinePassed reports whether the task's absolute deadline has been
-// reached. Task deadlines beat per-attempt timeouts so an expired task fails
-// with deadline_exceeded instead of burning another retry.
-func deadlinePassed(task domain.Task, now time.Time) bool {
-	return task.Deadline != nil && !now.Before(*task.Deadline)
 }
 
 // settledTimeout is wired by await before calling timedOut with the real
@@ -1053,6 +1061,32 @@ func (d *HTTPDispatcher) report(ctx context.Context, a domain.Attempt, state dom
 		return nil
 	}
 	return err
+}
+
+// failDeadline cancels any live runtime session and reports a non-retryable
+// task-level deadline failure through results.Service.
+func (d *HTTPDispatcher) failDeadline(ctx context.Context, a domain.Attempt, client runtime.RuntimeClient) (domain.Attempt, error) {
+	if client != nil {
+		d.cancelSession(client, a.RuntimeSessionID)
+	}
+	return d.fail(ctx, a, domain.AttemptFailed, "deadline_exceeded", "task deadline passed", false)
+}
+
+// cancelStoredSession cancels a persisted runtime session when reconcile can
+// still resolve its node/runtime client, ignoring lookup failures.
+func (d *HTTPDispatcher) cancelStoredSession(ctx context.Context, a domain.Attempt) {
+	if a.RuntimeSessionID == "" {
+		return
+	}
+	node, err := d.store.GetNode(ctx, a.NodeID)
+	if err != nil {
+		return
+	}
+	client, err := d.runtime.ForNode(ctx, node)
+	if err != nil {
+		return
+	}
+	d.cancelSession(client, a.RuntimeSessionID)
 }
 
 func (d *HTTPDispatcher) cancelSession(client runtime.RuntimeClient, sessionID string) {

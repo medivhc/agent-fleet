@@ -85,6 +85,12 @@ type Task struct {
 	FinishedAt        *time.Time
 }
 
+// DeadlineExceeded reports whether now is at or past the task's optional
+// deadline. A task without a deadline never expires.
+func (t Task) DeadlineExceeded(now time.Time) bool {
+	return t.Deadline != nil && !now.Before(*t.Deadline)
+}
+
 // Attempt is one dispatch of a task to one node.
 type Attempt struct {
 	ID               AttemptID

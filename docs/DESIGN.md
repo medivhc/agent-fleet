@@ -938,6 +938,14 @@ queued ──route──▶ scheduled ──dispatch──▶ dispatching ──
 6. 父任务不能先于子任务进入 `succeeded`；默认策略 `all_success` 要求所有子任务
    `succeeded` 或 `cancelled`（取消视为不满足，除非父任务也被取消）。
 
+> **W-39 补记（`deadline` 到期执行落地）**：任务级绝对 deadline 经 `POST /v1/tasks`
+> 可选字段接入（RFC3339，归一 UTC 落库；过去时间接受并走 queued 过期路径）。调度器
+> 每轮队列/对账先扫描非终态过期任务（`awaiting_human` 除外）：queued 不建 attempt
+> 直接 `failed/deadline_exceeded`；活跃任务与 `dispatching`/`running` attempt 同事务
+> 失败、补入 `scheduled→failed`/`retry_wait→failed` 转换，并通过后台有界取消 runtime
+> session；结果服务与 HTTP/platoon 派发器阻止 deadline 后的重试、迟到成功或人工等待。
+> 见 [`docs/coordinator/39-task-deadline.md`](coordinator/39-task-deadline.md)。
+
 ### 5.3 创建与幂等
 
 - `POST /v1/tasks` 必须支持 `Idempotency-Key`。作用域 = `method + path + issuer`。
@@ -2019,6 +2027,13 @@ COMMIT;
 > 规范化后写入 `tasks.min_runtime_version`；`taskView` 在设置时返回该字段，
 > 未设置时省略。handoff 目标版本不满足任务下限时返回 `409 version_mismatch`。
 > 见 [`docs/coordinator/38-task-min-runtime-version.md`](coordinator/38-task-min-runtime-version.md)。
+
+> **W-39 补记（`deadline` 创建与到期视图落地）**：`POST /v1/tasks` 接受可选
+> `deadline`（RFC3339 时间文本，非法/非字符串 `400 invalid_request`），归一化为 UTC
+> 写入既有 `tasks.deadline`；`taskView` 仅在设置时返回该字段。过去时间同样接受，
+> 由调度器 queued 过期路径立即失败为 `failed/deadline_exceeded`。到期任务/attempt
+> 错误码均为 `deadline_exceeded`（非重试），与 `task_timeout` 的单 attempt 超时区分。
+> 见 [`docs/coordinator/39-task-deadline.md`](coordinator/39-task-deadline.md)。
 
 > **W-33 补记（任务输入 `inputs` 落地）**：`POST /v1/tasks` 现接受可选
 > `inputs: []ArtifactRef`（§4.4/§8.3），通过 `domain.NormalizeInputArtifacts`

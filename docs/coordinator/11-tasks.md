@@ -177,3 +177,21 @@ W-02 DDL 没有 `nodes.weight`，而 §7.3 需要权重；`0002_node_weight.sql`
   置于 attempt timeout、重试与 `on_exhausted=human` 之前；到期后迟到结果或成功
   上报不能覆盖已过期终态，也不计入 `infra_failures`/节点熔断。
 - 实现与测试见 [`40-task-deadline.md`](40-task-deadline.md)。
+
+## 13. W-39 补记：任务级 `deadline`
+
+- `POST /v1/tasks` 新增可选 `deadline`（RFC3339/RFC3339Nano 字符串，省略或 `null`
+  表示未设置；非法时间文本/数字/空字符串返回 `400 invalid_request` 且不落库）；
+  创建时归一化为 UTC 写入既有 `tasks.deadline`，详情/列表/结果响应的 `task` 在设置
+  时输出该字段，未设置时省略；过去时间同样接受，避免客户端/协调者时钟偏差拒绝。
+- 新增 `store.ListExpiredTasks`/`store.ExpireTask`：后者在单事务内校验任务非终态且
+  deadline 已到，任务与 `dispatching`/`running` 活跃 attempt 同置
+  `failed/deadline_exceeded`（清 lease/next_attempt_at，写 `task.failed` 事件），
+  返回活跃 attempt 供后台取消；补入 `scheduled→failed`、`retry_wait→failed` 转换。
+- 调度器在队列/对账轮次先扫描过期任务：queued 走既有 `expireQueued`（不建
+  attempt/runtime 调用）；其余活跃状态走 `ExpireTask`，写 `task.expired` 审计并复用
+  `cancelRuntimeAsync` 后台取消 runtime（失败追加 `cancel_error`，不重复写事件/取消）。
+- HTTP/platoon 派发器、对账与轮询在 deadline 到期时优先于 attempt timeout 取消并
+  上报不可重试 `deadline_exceeded`；结果服务对迟到上报归一失败，汇聚/重试提升/
+  `shouldRetry` 均阻止 deadline 后再重试、迟到成功或进入 `awaiting_human`。
+- 实现与测试见 [`39-task-deadline.md`](39-task-deadline.md)。

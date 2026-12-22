@@ -76,6 +76,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, t domain.Task, _ domain.Node,
 	if err := d.configured(); err != nil {
 		return a, err
 	}
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		return d.failDeadline(ctx, a)
+	}
 	if strings.TrimSpace(a.RuntimeSessionID) == "" {
 		out, err := d.adapter.Submit(ctx, t)
 		if err != nil {
@@ -138,6 +141,9 @@ func (d *Dispatcher) Reconcile(ctx context.Context, t domain.Task, a domain.Atte
 	}
 	if domain.IsTerminalAttemptState(a.State) {
 		return a, nil
+	}
+	if t.DeadlineExceeded(d.clock.Now().UTC()) {
+		return d.failDeadline(ctx, a)
 	}
 	if strings.TrimSpace(a.RuntimeSessionID) == "" {
 		return d.reportFailure(ctx, a, "attempt_incomplete",
@@ -323,12 +329,24 @@ func (d *Dispatcher) housekeeping(ctx context.Context, t domain.Task, a domain.A
 			return true, a, nil
 		}
 	}
-	if d.timedOut(t, a, d.clock.Now().UTC()) {
+	now := d.clock.Now().UTC()
+	if t.DeadlineExceeded(now) {
+		out, err := d.failDeadline(ctx, a)
+		return true, out, err
+	}
+	if d.timedOut(t, a, now) {
 		d.cancelRemote(a)
 		out, err := d.reportFailure(ctx, a, "task_timeout", "attempt exceeded task timeout", retryOnTimeout(t))
 		return true, out, err
 	}
 	return false, a, nil
+}
+
+// failDeadline cancels any live platoon task and reports a non-retryable
+// task-level deadline failure through results.Service.
+func (d *Dispatcher) failDeadline(ctx context.Context, a domain.Attempt) (domain.Attempt, error) {
+	d.cancelRemote(a)
+	return d.reportFailure(ctx, a, "deadline_exceeded", "task deadline passed", false)
 }
 
 func (d *Dispatcher) timedOut(t domain.Task, a domain.Attempt, now time.Time) bool {

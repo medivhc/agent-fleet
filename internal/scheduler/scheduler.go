@@ -297,7 +297,7 @@ func (s *scheduler) queueTick(ctx context.Context) {
 		return
 	}
 	// Enforce absolute task deadlines before promoting retries, migrating or
-	// claiming work so an expired task never gets dispatched again.
+	// claiming work so an expired task never gets dispatched again (§5.2/§14.3).
 	s.expireDeadlines(ctx, s.deps.Clock.Now().UTC())
 	if s.deps.Results != nil {
 		if n, err := s.deps.Results.PromoteDueRetries(ctx, 100); err != nil {
@@ -440,7 +440,7 @@ func (s *scheduler) claimOne(ctx context.Context, nodes []domain.Node, migration
 		if ctx.Err() != nil {
 			return false
 		}
-		if t.Deadline != nil && !now.Before(*t.Deadline) {
+		if t.DeadlineExceeded(now) {
 			s.expireQueued(ctx, t, now)
 			continue
 		}
@@ -614,35 +614,6 @@ func (s *scheduler) markQueuedReason(ctx context.Context, t domain.Task, reason 
 	}
 }
 
-func (s *scheduler) expireQueued(ctx context.Context, t domain.Task, now time.Time) {
-	payload, _ := json.Marshal(map[string]any{
-		"task_id": string(t.ID), "state": string(domain.TaskFailed), "code": "deadline_exceeded",
-	})
-	_, err := s.deps.Store.UpdateTaskWithEvent(ctx, t.ID, t.Version, func(task *domain.Task) error {
-		if task.State != domain.TaskQueued {
-			return domain.ErrConflict
-		}
-		task.State = domain.TaskFailed
-		task.StateReason = "deadline_exceeded"
-		task.LastError = &domain.TaskError{
-			Code: "deadline_exceeded", Message: "task deadline passed before dispatch", Retryable: false,
-		}
-		task.FinishedAt = &now
-		task.NextAttemptAt = nil
-		return nil
-	}, domain.TaskEvent{Type: domain.EventTaskFailed, Payload: payload, CreatedAt: now})
-	if err != nil {
-		if !errors.Is(err, domain.ErrConflict) && ctx.Err() == nil {
-			s.deps.Logger.Debug("expire queued task failed", "task_id", t.ID, "err", err)
-		}
-		return
-	}
-	s.recordAudit(ctx, "task.expired", t.ID, map[string]any{
-		"state": string(domain.TaskFailed),
-		"code":  "deadline_exceeded",
-	})
-}
-
 // expireDeadlines fails every non-terminal task whose absolute deadline has
 // passed. Queued tasks keep the existing pre-dispatch behaviour; active tasks
 // close their attempt in the same transaction and schedule a background
@@ -690,6 +661,35 @@ func (s *scheduler) expireActiveTask(ctx context.Context, t domain.Task, now tim
 	if s.deps.Dispatcher != nil && len(active) > 0 {
 		s.cancelRuntimeAsync(ctx, active)
 	}
+}
+
+func (s *scheduler) expireQueued(ctx context.Context, t domain.Task, now time.Time) {
+	payload, _ := json.Marshal(map[string]any{
+		"task_id": string(t.ID), "state": string(domain.TaskFailed), "code": "deadline_exceeded",
+	})
+	_, err := s.deps.Store.UpdateTaskWithEvent(ctx, t.ID, t.Version, func(task *domain.Task) error {
+		if task.State != domain.TaskQueued {
+			return domain.ErrConflict
+		}
+		task.State = domain.TaskFailed
+		task.StateReason = "deadline_exceeded"
+		task.LastError = &domain.TaskError{
+			Code: "deadline_exceeded", Message: "task deadline passed before dispatch", Retryable: false,
+		}
+		task.FinishedAt = &now
+		task.NextAttemptAt = nil
+		return nil
+	}, domain.TaskEvent{Type: domain.EventTaskFailed, Payload: payload, CreatedAt: now})
+	if err != nil {
+		if !errors.Is(err, domain.ErrConflict) && ctx.Err() == nil {
+			s.deps.Logger.Debug("expire queued task failed", "task_id", t.ID, "err", err)
+		}
+		return
+	}
+	s.recordAudit(ctx, "task.expired", t.ID, map[string]any{
+		"state": string(domain.TaskFailed),
+		"code":  "deadline_exceeded",
+	})
 }
 
 func (s *scheduler) recordAudit(ctx context.Context, action string, taskID domain.TaskID, detail map[string]any) {

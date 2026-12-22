@@ -12,8 +12,8 @@ import (
 )
 
 // ListExpiredTasks returns non-terminal tasks whose absolute deadline is at or
-// before now, ordered by deadline and id. The scheduler uses it every queue and
-// reconcile tick so task deadlines are enforced in every active state, not only
+// before now, ordered by deadline and id. The scheduler uses it on every queue
+// and reconcile tick so deadlines are enforced in every active state, not only
 // while a task is still queued (§5.2/§14.3).
 func (d *DB) ListExpiredTasks(ctx context.Context, now time.Time, limit int) ([]domain.Task, error) {
 	if limit <= 0 {
